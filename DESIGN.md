@@ -10,88 +10,89 @@ A keyboard-first macOS menubar app, similar to [cctop](https://cctop.app/), that
 
 Unlike cctop, Monk does not install agent hooks, read agent transcripts, or maintain agent-specific integrations. Programs report their own status using OSC 7501. Monk works equally well with coding agents, builds, deployments, and other reporting programs.
 
-**Initial platform:** macOS 13+, SwiftUI/AppKit. Protocol and state-management code remain independent of the UI.
+**Initial platform:** macOS 14+ ([cmux's minimum](https://cmux.com/docs/getting-started#requirements)). Build Monk in Rust with [Rune](https://github.com/anomalyco/rune): a native macOS status item and a Rune-rendered panel, without a webview. Keep adapters and state management independent of Rune so they can be tested without a desktop session.
 
 ## Fundamental constraint
 
 OSC 7501 is a program-to-terminal protocol, not a discovery or subscription API. It provides no way for a separate app to query terminal records. A menubar app cannot simply listen for every OSC on the machine.
 
-**Initial integration: cmux.** Assume cmux exposes the required APIs for current OSC 7501 records, record/lifecycle changes, terminal identity, and exact-pane focus. Monk is a client of those APIs; cmux owns terminal parsing and protocol lifecycle semantics.
+**Initial integration: cmux.** cmux owns OSC parsing and record lifecycle. [cmux 0.65.1](https://cmux.com/docs/changelog/0.65.1) documents `program_status.changed` on its live event stream; it is the starting point for the cmux preview spike, not evidence of complete-discovery support. The [socket API](https://cmux.com/docs/api) supports terminal discovery and exact surface focus. The [event contract](https://github.com/manaflow-ai/cmux/blob/main/docs/events.md#event-catalog) exposes `id`, `state`, `kind`, `progress`, and `updated_seq`, but deliberately omits OSC `app`, `title`, and `msg`.
 
-The MVP requires neither a PTY wrapper nor a Monk-specific bridge service. Existing reporting sessions in cmux are discovered on connection, without changing how agents are launched. Programs must emit OSC 7501 natively; non-emitting agents are explicitly unsupported, not guessed from screen contents.
+**Stock cmux supports a live preview, not complete discovery.** Each change carries the current records for that terminal, possibly in chunks. There is no documented query for all current OSC 7501 records, and bounded replay cannot recover a quiet terminal whose last change is no longer retained. Listing surfaces tells Monk what exists, not what those surfaces last reported. Complete cmux coverage would require an upstream snapshot of current records with a cursor that can be used to resume the same stream. Monk does not maintain cmux and does not gate its MVP on that change arriving. A richer cmux panel also requires opt-in access to the omitted text; it is not required for the structured-status MVP.
 
-Other terminal emulators come later through terminal adapters. Concrete cmux method names, transport details, and minimum supported version must be pinned during implementation rather than invented in this design.
+**Delivery order: cmux preview → Rex → Herdr Core → possible Orca/T3 Code adapters.** Rex and Herdr Core expose current-record queries and live updates, making them the planned path to complete startup and recovery without waiting for cmux changes. These are documented capabilities, not completed integration tests: verify supported builds, ordering, recovery, and macOS navigation before claiming full support. Coverage is per runtime, not machine-wide; adding Rex or Herdr does not resolve unknown statuses inside cmux.
+
+Neither mode needs a PTY wrapper, a Monk-specific bridge, or changes to how agents launch. Programs must emit OSC 7501 natively. Monk does not infer status from screen contents, transcripts, or sidebar display strings. Rex and Herdr Core follow cmux through adapters. Orca and T3 Code are later candidates whose agent/thread APIs would broaden the OSC-only scope; they are not MVP dependencies.
 
 ## Experience
 
 ### Menubar
 
-A compact monochrome glyph with a count of sessions needing attention. Optional semantic color:
+A native status item in the macOS system menu bar (the same area as battery and clock, with no fixed position), separate from the cmux sidebar. Use a monochrome glyph and a count of sessions known to need attention. When coverage is incomplete, label the view as partial and distinguish an unknown count from a confirmed zero. Optional semantic color:
 
 - Red: an unacknowledged failure.
 - Amber: a blocked session.
 - Blue: an unseen completion.
-- Green: work is running and nothing needs attention.
-- Muted: idle or no sessions.
+- Green: work is running and nothing needs attention in a complete view.
+- Muted: idle, no sessions, or no known active state. Distinguish partial coverage or disconnection in the label.
 
 Always pair color with a symbol and text. Count sessions, not nested records, so one agent with ten workers does not dominate the badge.
 
 ### Panel
 
-A roughly 420-point-wide popover; optionally pinnable as a floating window.
+A roughly 420-point-wide Rune launcher panel positioned below the status item, not an AppKit `NSPopover`. On click, anchor it using `Tray::rect()`; on global shortcut, open it with keyboard focus and fall back to placement on the active display if the item is unavailable. Escape or focus loss dismisses it; a pinnable floating window is optional polish.
+
+Example with stock cmux data. Labels come from available terminal/workspace metadata, not OSC text:
 
 ```text
- Monk                           2 need you   ⚙
+ Monk                     2 known to need you
  ────────────────────────────────────────────
  Search sessions…                          /
 
  NEEDS YOU
  1  ◇ api-service                 Permission
-      Claude Code · cmux / api / pane 3
-      Allow deployment to staging?        2m
+      cmux / api / pane 3                 2m
 
  2  ✓ docs-site                         Done
-      Codex · cmux / docs / pane 2
-      Updated navigation and tests       35s
+      cmux / docs / pane 2               35s
 
  WORKING
  3  ● payments                          42%
-      Pi · cmux / payments / pane 1
-      Running integration tests
+      cmux / payments / pane 1
       ▸ 2 child records
 
- IDLE
- 4  ○ infra
-      Terraform · cmux / infra / pane 1
+ STATUS UNKNOWN
+ 4  — infra
+      cmux / infra / pane 1
 
  ────────────────────────────────────────────
- Sessions   Recent                 ⌘K Navigate
+ Partial coverage                    ⌘K Navigate
 ```
 
-Each card has a title, reported app, trusted source terminal, status message, and time since its status changed. Do not label this time as process uptime. Show progress only when reported; otherwise use an indeterminate indicator.
+Each card identifies its source and shows any known state, blocked kind, and reported progress. Missing progress on `working` or `blocked` is indeterminate, never zero. Show time since a status transition only when Monk has a reliable event time for that transition; `updated_seq` is not a timestamp, and discovery time is not process uptime. If a future API exposes OSC `app`, `title`, or `msg`, show them as optional, untrusted fields distinct from source metadata.
 
-An expandable detail view lists child records, connection health, record ID, and focus capability. If project or working-directory metadata is unavailable, fall back to terminal label; never infer a project from `msg`.
+An expandable detail view lists child records, connection health, record IDs, and focus capability. Fall back to the terminal label when project metadata is unavailable. “Status unknown” means Monk lacks a current baseline; “No current status reported” means cmux has confirmed an empty record set, not that the program is idle or incapable of reporting.
 
 ### Navigation
 
 - Configurable global shortcut opens navigate mode.
 - `1–9` focuses the corresponding visible session.
 - Arrow keys select; Return focuses; Escape closes.
-- `/` searches title, app, message, and available project metadata.
+- `/` searches available terminal/workspace labels and project metadata. Include reported app, title, and message only if the adapter actually exposes them.
 - “Next needing attention” cycles blocked, failed, and unseen-completed sessions.
 - Snapshot the numbered order while navigate mode is open; incoming events must not move targets under the user's fingers.
 
-Focus goes through cmux to the originating workspace and pane, then raises cmux. Revalidate the target before focusing; if the pane has closed, show “Session no longer available” rather than jumping to a different pane. Future terminal adapters must declare their focus capabilities explicitly.
+Focus the exact `surface_id` via `surface.focus`, not just the split pane: a pane can contain multiple surfaces. Revalidate the target and its current route through cmux before focusing. Verify that the command raises the correct cmux window from Monk; if the target has closed, show “Session no longer available” rather than falling back to another surface. Future adapters must declare their focus capabilities explicitly.
 
 ### Notifications
 
-Off by default or explicitly enabled during onboarding. Notify on entry into `blocked`, `done`, or `error`, and on a blocked-kind change. Repeated messages and progress updates do not repeatedly alert. Coalesce bursts per source and rate-limit desktop notifications.
+Off by default. Use `rune-notify` from the bundled app after the user opts in. Notify on observed entry into `blocked`, `done`, or `error`, and on a blocked-kind change. Bootstrap, replay, and the first complete view after a gap establish a baseline without alerting. Repeated reports and progress updates do not repeatedly alert. Coalesce bursts per source and rate-limit desktop notifications.
 
-Clicking a notification focuses the source. Never offer an “Approve” action: OSC 7501 describes state but does not authorize or implement interaction.
+Clicking a notification revalidates and focuses the exact source. Use source labels and state by default; omit OSC messages unless available and explicitly enabled. Never offer an “Approve” action: OSC 7501 describes state but does not authorize or implement interaction.
 
 ### Recent
 
-Store optional, bounded local history of session labels and trusted project locations. Messages are not persisted by default. Opening a recent item opens its known project or terminal application; it does not claim to resume an agent conversation. Do not store transient pane handles as durable resume links.
+Store optional, bounded local history of session labels and trusted project locations. Messages are not persisted by default. Opening a recent item opens its known project or terminal application; it does not claim to resume an agent conversation. Do not store transient surface handles as durable resume links.
 
 Worktree cleanup, token accounting, conversation history, model details, and costs are outside the initial scope: OSC 7501 does not carry them.
 
@@ -101,78 +102,117 @@ Worktree cleanup, token accounting, conversation history, model details, and cos
  Reporting programs
        │ OSC 7501 over their existing PTYs
        ▼
- cmux — parsing, records, lifecycle, pane identity
-       │ existing cmux API
+ cmux / Rex / Herdr Core — parsing, records, lifecycle, terminal identity
+       │ runtime-specific queries + event streams
        ▼
- CmuxAdapter — snapshot, changes, health, focus
-       │ normalized terminal events
+ CmuxAdapter / RexAdapter / HerdrCoreAdapter
+       │ topology, current/live status, health, focus capabilities
+       │ normalized events and coverage
        ▼
- Monk state store
- ├─ source registry
- ├─ per-pane records
+ Monk core (Rust, no Rune dependency)
+ ├─ source registry and per-surface records
  ├─ attention reducer
  └─ notification policy
        │
        ▼
- Menubar / panel / history
-       │ focus(workspace, pane)
-       └──────────────────────────► CmuxAdapter → cmux
+ Rune status item / panel / history
+       │ focus(surface)
+       └──────────────────────────► source adapter → owning runtime
 ```
+
+### Rust and Rune boundary
+
+Run socket I/O and reconnect logic off the UI thread. Feed bounded, normalized updates into the Rust core; Rune consumes view state and dispatches user intents. Run Rune's event loop and status item on the macOS main thread, keeping the accessory app alive with no panel open. Start from Rune's [background and launcher examples](https://github.com/anomalyco/rune/blob/dev/examples/README.md#desktop-input-windows-and-overlays). Use headless Rune tests for layout and keyboard navigation, and test actual menu-bar placement, focus, Spaces, multiple displays, and VoiceOver on macOS.
+
+Rune is pre-release. Pin a tested git revision and its matching workspace Cargo patches. Rune's development installer is not a release pipeline; build, sign, and notarize the distributable `.app` separately.
 
 ### Source identity
 
-The primary key is `(cmuxInstance, paneIncarnation, recordId)`, not `app`, title, cwd, PID, or socket connection. Root uses an internal empty record ID. Use cmux's stable IDs and retain workspace/window references for focus. Reconnection must not change identity; a closed pane's replacement must not inherit its records or acknowledgement state.
+Namespace records by adapter/runtime instance, terminal incarnation, and record ID. Each adapter must define restart and replacement detection; connection-local sequence numbers are not durable identities. For cmux, key records by process (`boot_id`), terminal surface incarnation, and record ID. Use the cmux surface UUID as the routing handle, and track workspace, window, and pane as mutable location metadata. Root uses an internal empty record ID. Reconnecting to the same boot does not change identity; a surface move updates its route without creating a duplicate. Apply cmux's removal events, and verify how the supported build signals respawn or replacement so a new terminal never inherits old records or acknowledgement state even if a routing handle is reused.
 
 Keep these categories separate:
 
-- **Reported:** state, ID, app, title, message, kind, progress. Untrusted program input.
-- **Source metadata:** terminal app, window/tab/pane handles, lifecycle, connection health, optional cwd. Supplied by the collector, not by OSC message text.
-- **Presentation:** effective inherited app, attention, acknowledgement, grouping, user aliases.
+- **Reported:** state, record ID, kind, progress, and optional OSC app, title, and message. Treat them as untrusted program input.
+- **Source metadata:** terminal app, surface and location handles, lifecycle, connection health, optional cwd. Supplied by the collector, not by OSC message text.
+- **Presentation:** status coverage, effective inherited app when available, attention, acknowledgement, grouping, user aliases.
 
-Do not assume hierarchical records are separate processes or actual agent subagents. They are records grouped by path.
+Group child records by path. Do not assume they represent separate processes or agent subagents.
 
 ### Terminal adapter boundary
 
-Keep a small internal interface, implemented first by `CmuxAdapter`:
+Each adapter reports capabilities separately: topology discovery, live status, complete status snapshot, reported text, and exact-terminal focus. Complete coverage and UI focus are independent capabilities. Unknown cmux sources remain unknown even when other adapters have complete coverage; a global count is complete only when all monitored sources have current baselines.
 
-- Connect and report API compatibility and connection health.
-- Obtain a complete snapshot of panes, metadata, and current records.
-- Observe record replacement/removal and pane lifecycle changes.
-- Focus a source-owned workspace/pane target and return success or failure.
+For `CmuxAdapter`, use cmux's supported Unix socket discovery and authentication. Use `system.capabilities` and workspace/surface queries (`workspace.list`, `surface.list`) on the request connection. Subscribe to `program_status.changed` and topology/lifecycle events via `events.stream` on a separate connection; the subscription takes over that socket. Do not add a parallel daemon or use the on-disk event log as a source of current truth.
 
-These are internal responsibilities, not proposed cmux wire-method names. Use cmux's existing transport, authentication, and API framing; do not introduce a parallel daemon or event protocol.
+**Stock cmux:** Subscribe before querying topology and buffer events during discovery. Reconcile surface IDs with the queries and lifecycle events, and re-query topology if their ordering leaves a route ambiguous. Start surfaces as unknown and use each complete `program_status.changed` snapshot as a baseline for its surface. Assemble chunks by `snapshot_id` and validate indices and totals before applying them atomically. Use `boot_id`, `seq`, and cmux's resume acknowledgement to catch up within the same boot. Commit the cursor only through fully applied events; a filtered stream can legitimately skip sequence numbers. On a replay gap, boot change, or unrecoverable loss, refresh topology and invalidate affected status baselines. Do not count stale records as current or apply partial chunks. A quiet surface may stay unknown indefinitely; show that rather than guessing.
 
-Snapshot and subscription must form a consistent view. Use cmux's ordering/revision facilities where available; otherwise buffer changes during bootstrap and reconcile against a fresh snapshot. On an ordering gap or uncertain state, resynchronize rather than guess. Reconnection replaces the source snapshot atomically without replaying existing attention states as new notifications.
+**Snapshot-capable cmux (optional future upgrade, not an MVP dependency):** Obtain authoritative current records tied to a `boot_id` and stream cursor, then replay newer changes and follow live events. If the cursor cannot be resumed, fetch a new snapshot. Replace the baseline atomically, including empty record sets, without raising notifications for pre-existing states.
 
-cmux is authoritative for record removal and terminal lifecycle. Monk does not independently time out records, reparse terminal output, or send feature-detection replies.
+cmux is authoritative for record removal and terminal lifecycle. Monk does not time out program records, reparse terminal output, or send feature-detection replies.
+
+### Adapter research and implementation requirements
+
+Findings below are from official documentation and published API/source contracts, not local integration tests. Pin tested versions and inspect installed capabilities/schemas; repository main may differ from released builds.
+
+#### Rex — next adapter, planned complete coverage
+
+- `com.superlogical.terminal.program_status` queries records already held by a terminal, including quiet terminals that reported before Monk started. Discover sessions/blocks through `session.attach_all`, `session.view`, and `session.list_blocks`; account for detached blocks and their focus limitations.
+- `session.attach_all` with `event_scope: all` starts server-wide events and returns the session inventory with a sequence boundary. Consume `terminal.program_status_changed` and `terminal.program_status_removed`, plus topology/lifecycle changes.
+- Subscribe and buffer before querying terminal records. Verify that each status query's response watermark consistently separates its baseline from later events; apply only newer events for that terminal. Authoritative per-terminal baselines are sufficient; one global status snapshot is not required.
+- Rex documents ordered events and disconnects slow consumers rather than silently skipping events. Reconnect and rebuild baselines through queries. Durable replay is unnecessary when current records can be queried; coverage is incomplete during recovery.
+- `session.focus_block` selects the exact block and makes its Rex window active in the server model. Separately verify selecting the right session and raising the native macOS window from Monk; server focus alone does not establish that guarantee.
+- Inspect the installed status schema for optional text fields and record semantics before enabling richer display.
+
+Sources: [Server API](https://www.superlogical.com/rex/docs/automate/server-api), [method reference](https://www.superlogical.com/rex/docs/reference/api), [Lua/block methods](https://www.superlogical.com/rex/docs/reference/lua), [events](https://www.superlogical.com/rex/docs/reference/events).
+
+#### Herdr Core — following Rex, planned complete coverage
+
+- Integrate **Herdr Core**, used by the Herdr app, not the separate Herdr TUI server/API. Their sessions and contracts are not interchangeable.
+- `terminal.list` / `terminal.get` expose stored root `status`, additional `records`, `reported`, and `status_ms`. Records include structured status and optional `app`, `title`, and `msg`. Silence does not erase stored status; never-reporting programs are unreported, not inferred idle. `status_ms` describes a root-state change, not uptime or last terminal output.
+- `events.subscribe` returns `{seq, terminals}` as the initial baseline, followed by sequenced updates. A `status` event carries replacement status fields, not a patch to the records map.
+- On lag, `missed` supplies a fresh snapshot: replace cached state and discard events at or below its sequence boundary. Reconnect with a fresh subscription baseline; sequence numbers restart with the core process. Plain-mode subscriptions dedicate their connection to notifications; use another connection for queries.
+- Attach-stream `FOCUS` frames concern terminal viewers, not desktop app navigation. The researched Core schema does not establish an API to raise Herdr and select a particular pane. Investigate an app-level route; complete status coverage alone does not establish full Monk navigation.
+- The API is preview. Inspect `hc schema` / `rpc.discover` and handshake capabilities from the installed build.
+
+Sources: [Core API/event contract](https://github.com/herdrdev/herdr-core/blob/master/schema/README.md), [OpenRPC schema](https://github.com/herdrdev/herdr-core/blob/master/schema/hc.openrpc.json), [Core versus TUI](https://herdr.dev/getting-started).
+
+#### Orca and T3 Code — candidates after Rex and Herdr
+
+These expose runtime-specific agent state rather than a common OSC record contract. Supporting them would explicitly broaden Monk beyond protocol-native terminal monitoring. They discover state within their own runtimes, not arbitrary agents elsewhere.
+
+- **Orca:** documented JSON CLI (`orca agent list`, agent details) and plugin inventory APIs read existing/last-known state; plugin `agent.status.changed` supplies updates. CLI terminal switching and plugin `terminal.focus` are navigation candidates. The public plugin contract does not document an atomic status snapshot/replay cursor. Treat events as invalidations, re-query inventory, and reconcile after reconnect and periodically; validate freshness, host coverage, truncation, and missing-agent semantics before claiming complete coverage. Blocked/waiting status is not a complete pending-approval queue. Richer internal RPCs are version-coupled, not a supported external monitoring contract. A forwarding plugin requires an explicit installation/consent decision, not a hidden Monk bridge.
+- **T3 Code:** its documented external MCP interface supports read-only thread inventory/details (`t3_thread_list`, `t3_thread_read`), run waits, and milestone subscriptions including needs-input and settled outcomes. Follow pagination and re-read current thread state after gaps; milestone retention is bounded and restart-sensitive, not a complete replication stream. Map thread/run state, approvals/questions, archived/settled state, and background work deliberately rather than treating them as OSC states. Returned web links are navigation candidates; exact native-window focus is unverified. First-party HTTP/RPC snapshot/sequence subscriptions are richer but require a deliberate version-pinned integration if used instead of external MCP.
+
+Sources: [Orca CLI](https://orca.dev/docs/cli/reference), [Orca plugin API](https://github.com/stablyai/orca/blob/main/skill-guides/orca-plugin-authoring/references/host-api.md), [Orca events](https://github.com/stablyai/orca/blob/main/skill-guides/orca-plugin-authoring/references/events.md), [T3 external clients](https://github.com/pingdotgg/t3code/blob/main/docs/user/outside-agents.md), [T3 MCP contracts](https://github.com/pingdotgg/t3code/blob/main/packages/contracts/src/orchestratorMcp.ts).
 
 ### Connection and onboarding
 
-1. Detect cmux and connect to its API.
-2. Check the required capabilities and explain any version or permission issue.
-3. Populate existing sessions from a snapshot, then follow live changes.
-4. Offer a synthetic OSC 7501 test in cmux to verify reporting and exact-pane focus.
+Detect each enabled runtime and explain its coverage and navigation capabilities separately. Rex and Herdr should populate existing records before following live changes; if verification fails, show unknown coverage rather than silently degrading to a complete-looking view. Native app navigation remains a separate capability gate.
+
+For the initial cmux integration:
+
+1. Detect cmux and check socket access from a normally launched Monk app. cmux's [default `cmuxOnly` policy blocks external clients](https://github.com/manaflow-ai/cmux/issues/3089). If necessary, direct the user to cmux Settings → Automation to opt into Automation or Password mode; never change settings or enable unrestricted access on the user's behalf.
+2. Check capabilities and explain version or permission issues. On stock cmux, show “Live preview — existing status may be unknown.” With a snapshot-capable version, populate existing reports before following live changes.
+3. Offer a synthetic OSC 7501 test in cmux to verify reporting and exact-surface focus.
 
 If cmux is absent, show “Open cmux to monitor sessions.” If disconnected, retain a visibly stale last-known view and retry with bounded backoff. Quitting Monk never changes running sessions. Avoid duplicate alerts with cmux's own notifications; document notification ownership and let the user choose which application alerts.
 
 ### Multiplexers and SSH
 
-The MVP's navigation unit is a cmux pane. Nested tmux/zellij sessions are not independently addressable unless cmux explicitly exposes their identities and focus routing; do not claim inner-pane support.
-
-Remote programs can report through an SSH PTY in cmux if intermediate layers preserve OSC 7501. Focus returns to that local cmux pane. Remote host identity is shown only when supplied by cmux metadata, never inferred from reported text. Broader remote and nested-multiplexer support comes later.
+The navigation unit is the owning runtime's terminal: a cmux surface, Rex terminal block, or Herdr Core terminal. Validate focus capabilities separately for each. For cmux, a program running over plain SSH can report if intermediate layers preserve OSC 7501; focus returns to its local terminal surface. Do not claim support for inner tmux/zellij panes or `cmux ssh-tmux` mirrors until the target build is verified to expose both their reports and focus routes. Show remote host identity only when supplied by cmux metadata.
 
 ## Protocol behavior
 
-Follow the semantics of the published [OSC 7501 specification, revision 0.4](https://www.superlogical.com/rex/docs/build/program-status). **cmux implements the wire parser and protocol enforcement; Monk consumes its parsed records.** The rules below define integration expectations, not a second parser in Monk.
+Use the published [OSC 7501 specification, revision 0.4](https://www.superlogical.com/rex/docs/build/program-status) as the reference. [cmux documents revision 0.3](https://github.com/manaflow-ai/cmux/blob/main/docs/program-status.md); verify the required behavior in the supported build rather than assuming exact parity. **cmux implements the wire parser and protocol enforcement; Monk consumes the parsed subset its API exposes.** The rules below are integration expectations, not a second parser in Monk.
 
 - cmux recognizes OSC 7501 framing and colon-separated key/value reports.
 - Each valid report replaces its record completely; omitted fields disappear.
 - Require a recognized state. Unknown keys are ignored; duplicate keys use the last value; malformed pairs follow the specification's skip rules.
 - `clear` removes the addressed record and descendants; root clear removes all records.
-- Resolve `app` from the nearest ancestor when absent. Inheritance is computed, not copied into stored child records.
+- If an adapter exposes OSC `app`, resolve absent values from the nearest ancestor without copying them into stored child records. Stock cmux does not expose the field in its status events.
 - Missing progress is indeterminate, never zero.
 - Preserve records across alternate-screen switches. RIS clears all; DECSTR does not.
-- On attached-process exit or OSC 133 prompt start, drop `working` and `blocked`; preserve `done` and `error`. Do not invent per-record process ownership: OSC 7501 supplies no PID.
+- On attached-process exit or OSC 133 prompt start, cmux drops `working` and `blocked` and preserves `done` and `error`. cmux separately dismisses `done` and `error` on pane focus; Monk follows the resulting event. Do not invent per-record process ownership: OSC 7501 supplies no PID.
 - There is no status heartbeat and no timeout-to-idle. Collector health is separate: on disconnection, show “Disconnected — last known state,” rather than pretending the program is still known to be running.
 - Respect the 4096-byte sequence cap, base64 and decoded-text limits, ID limits, and bounded record count. Support 256 records per terminal, with least-recently-updated eviction at capacity.
 - Validate the complete report before mutating state. Reject invalid UTF-8, invalid base64, and forbidden decoded controls as specified. Render text literally and neutralize bidi/invisible formatting outside the grid.
@@ -182,18 +222,18 @@ Follow the semantics of the published [OSC 7501 specification, revision 0.4](htt
 
 Store `state` separately from `attentionGeneration` and `acknowledgedGeneration`.
 
-A new relevant transition creates an attention generation. An explicit dismiss or verified source interaction acknowledges that generation. Merely opening Monk does not acknowledge every session. Focusing a terminal alone does not clear a permission request.
+A new relevant transition creates an attention generation. In Monk, an explicit dismiss acknowledges that generation. Merely opening Monk or focusing a terminal does not acknowledge a permission request. If cmux removes a record, that removal reflects cmux's lifecycle policy, not a Monk acknowledgement.
 
 - `blocked` stays in Needs You while blocked, even if its notification has been seen.
-- Acknowledged `done` and `error` leave Needs You but remain visible as results until replaced, cleared, or removed by the terminal's presentation policy.
+- Acknowledging `done` or `error` in Monk removes it from Needs You but does not remove the record. When cmux emits `dismissed` on pane focus, remove the records cmux removed; do not keep them as live results.
 - A subsequent report that genuinely re-enters an attention state can alert again.
-- Persisted history never resurrects active records after restart without a live source snapshot.
+- Persisted history never resurrects active records. Current state must come from cmux.
 
 For grouping, compute a display priority over all records: unacknowledged error, blocked, unseen done, working, idle. This is Monk UI policy, not OSC semantics. Never let an idle root hide a blocked child. Display both the chosen summary and child-state counts.
 
 ## Privacy and safety
 
-No transcript scraping, agent configuration edits, analytics, or session uploads. Do not log OSC messages by default; they can contain secrets. Offer a setting to hide messages in notifications.
+No transcript scraping, agent configuration edits, analytics, or session uploads. If OSC messages become available, keep them out of logs, history, and notifications by default; they can contain secrets.
 
 Treat every reported label as spoofable. Always show its collector-provided terminal origin. Never execute commands, follow paths, construct shell invocations, or choose focus targets from `msg`, `title`, or `app`. Focus targets come from the source registry and are validated on use.
 
@@ -201,41 +241,56 @@ Bound API queues, source counts, records, decoded display fields, and history. C
 
 ## Delivery plan
 
-### 1. cmux integration spike
+### 1. Rust + Rune spike on stock cmux
 
-Pin cmux's concrete API contract and minimum version. Implement `CmuxAdapter`, snapshot/bootstrap reconciliation, live updates, and exact workspace/pane focus. Use synthetic OSC 7501 reports to verify root/child records, lifecycle, and reconnection. Establish which target agents emit OSC 7501 natively.
+Build the real status item, anchored panel, global shortcut, and exact-surface focus. Test from a packaged accessory app on macOS. Pin the tested Rune revision and cmux release. Use synthetic OSC 7501 reports to verify root/child records, chunking, lifecycle, access modes, and reconnect behavior. Identify which target agents emit OSC 7501 natively. The stock-cmux build is a live preview with incomplete coverage, not the MVP.
 
-### 2. cmux-first MVP
+### 2. Rex — first planned full-MVP adapter
 
-Ship the native menubar panel, attention reducer, search, keyboard navigation, connection health, and opt-in notifications. Onboarding connects to cmux and discovers existing sessions—no wrapper command, agent plugin, or agent configuration edit.
+Implement `RexAdapter` using existing current-record queries and event subscriptions. Verify snapshot/event ordering, discovery of quiet pre-existing sessions, lifecycle, reconnect recovery, and exact native-app navigation against a pinned release. This is the path to full MVP, not a wait for a cmux snapshot API. Ship the Rune panel, structured search, keyboard navigation, attention reducer, connection health, and opt-in notifications once these acceptance gates pass. Keep cmux available with explicit preview/partial-coverage labeling.
 
-### 3. Polish
+### 3. Herdr Core — second planned full adapter
 
-Add notification coordination guidance, optional recent-project history, accessibility improvements, and robust API compatibility diagnostics.
+Implement `HerdrCoreAdapter` using subscription snapshots, replacement status events, and `missed` recovery. Verify root/child and text semantics, identity across core restart, and quiet-session discovery. Resolve native Herdr app navigation separately; if unavailable, label the adapter as complete-status but navigation-limited rather than claiming the full experience. Do not substitute Herdr TUI's different API.
 
-### 4. Other terminal emulators
+### 4. Evaluate Orca and T3 Code
+
+After Rex and Herdr, evaluate supported external APIs, state mappings, authentication, synchronization, and navigation. Decide explicitly whether to broaden the OSC-only scope and whether any plugin or version-coupled internal integration is acceptable. Neither candidate blocks the MVP.
+
+### 5. Polish
+
+Add a pinnable panel, optional recent-project history, and notification coordination. Enable rich OSC text per adapter after its schema and privacy behavior are verified; cmux still requires opt-in upstream exposure. Never reconstruct text from sidebar strings.
+
+### 6. Additional terminal emulators
 
 Add adapters behind the same internal interface, based on each terminal's actual APIs. Declare discovery, status, lifecycle, and focus capabilities explicitly. A PTY wrapper is not part of the current plan; reconsider only if a future terminal cannot expose the required data. No agent-specific compatibility layer in the core product.
 
 ## Acceptance tests
 
-- Two panes using identical app names, titles, and record IDs remain separate.
-- A blocked child remains visible under an idle root; clearing a parent removes its subtree.
-- A report omitting an old message or progress removes it.
-- cmux integration fixtures cover parsed record replacement, removal, inherited app, unknown states, and safe display of untrusted text; wire-parser conformance remains cmux's responsibility.
-- A command that emits once and runs silently for an hour remains working.
-- Done/error survive command exit; working/blocked do not. Collector loss is shown distinctly from command exit.
-- Progress updates do not spam notifications; a new blocked kind can notify.
-- Snapshot/reconnect does not duplicate sessions or replay old notifications as new transitions.
-- Navigate-mode numbering stays stable while records change.
-- Unsupported agents show “No status reported,” never an inferred busy state.
-- Existing cmux sessions appear on initial connection without relaunching agents.
-- Focus selects the correct cmux workspace and pane; a closed target fails safely.
-- cmux absence, incompatible API versions, and disconnects produce actionable UI states.
+**Stock-cmux preview and MVP**
+
+- Surfaces using identical labels and record IDs remain separate, even when they share a pane. A surface move updates routing without duplicating it; a replaced terminal inherits no status or acknowledgement.
+- A blocked child remains visible under an idle root. Clearing a parent removes its subtree, and replacing a report removes omitted progress. Incomplete chunks never change the displayed records.
+- An observed `working` record remains working while the program runs silently and the connection is healthy. Prompt start or process exit removes transient records; `done`/`error` survive command exit and are removed when cmux dismisses them on focus.
+- Replay and new baselines do not create duplicate notifications. Progress-only updates do not alert; a live blocked-kind change can.
+- In stock cmux, a quiet, already-running surface stays unknown until a complete status arrives. A disconnect looks stale, and a replay gap or cmux restart never silently restores old records or implies an empty system.
+- The status item appears in the macOS menu bar with no panel open. Clicking it anchors the panel correctly on multiple displays; the global shortcut opens navigation, search receives keyboard focus, and numbered targets stay stable while records change. Verify dismissal and focus handoff on macOS.
+- Focus selects the exact cmux surface and raises the correct window from a separately launched Monk. A closed target fails safely. Missing cmux, denied socket access, and incompatible capabilities show distinct, actionable states.
 - No agent configuration, launch commands, or transcript files are touched; quitting Monk leaves cmux sessions unchanged.
+
+**Complete-coverage adapters: Rex and Herdr Core; future snapshot-capable cmux**
+
+- Discover a reporting session that started before Monk and sends nothing further, without relaunching it. Recover the same state after a replay gap by fetching a new snapshot. Neither bootstrap nor recovery duplicates sessions or generates alerts for existing state.
+- A confirmed empty record set is distinct from unknown coverage. Once coverage is complete, the attention count includes all current reporting surfaces.
+- Exercise each snapshot/event boundary with concurrent updates, removals, and terminal creation/closure; no update may disappear or resurrect a removed record. Validate lag/reconnect recovery against the tested runtime, not just mocks.
+- Test mixed runtimes: complete Rex/Herdr coverage never turns an unknown cmux surface into a confirmed empty one. Report capability and coverage separately per source.
+- A full adapter must focus the correct terminal and raise the correct native app/window from Monk. If Herdr app navigation is unresolved, expose that limitation explicitly despite complete status coverage.
+- When rich text is enabled, verify report replacement, app inheritance, and literal rendering of untrusted text. Wire-parser conformance remains the owning runtime's responsibility.
 
 ## References
 
 - Product reference: https://cctop.app/
 - Normative protocol: https://www.superlogical.com/rex/docs/build/program-status
 - Motivation: https://mitchellh.com/writing/program-status-osc7501
+- cmux: [Socket API](https://cmux.com/docs/api), [event contract](https://github.com/manaflow-ai/cmux/blob/main/docs/events.md), [0.65.1 release notes](https://cmux.com/docs/changelog/0.65.1), [upstream status API request](https://github.com/manaflow-ai/cmux/issues/18397)
+- Rune: [Repository and dependency setup](https://github.com/anomalyco/rune), [desktop examples](https://github.com/anomalyco/rune/blob/dev/examples/README.md#desktop-input-windows-and-overlays), [macOS bundling notes](https://github.com/anomalyco/rune/blob/dev/scripts/mac-app.md)
