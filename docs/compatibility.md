@@ -113,8 +113,13 @@ target 14.0. Signing is ad-hoc only; no notarization/distribution claim is made.
 No remaining step-0 blocker is known for this limited baseline. Retain all gates
 above; do not extend these results to other builds or claim complete discovery.
 
-The app has no real adapter or async worker yet. Reducers, typed wire decoding,
-bounded async worker channels and socket orchestration arrive in later steps.
-That plumbing is explicitly deferred from the step-1 scaffold rather than hidden
-behind unused dependencies. The fixture tools are compatibility tooling, not a
-second OSC parser or a production transport.
+Step 2's desktop-independent core reducer, normalized adapter boundary, coverage,
+attention, and view projection are implemented; see [core state](core-state.md) for
+the contract and headless tests. Verified-incarnation tests do not certify stock
+cmux respawn: unverified incarnations cannot be acknowledged and explicitly lack
+replacement-safe focus. The preview can still resolve exact surface UUID routes.
+
+The app has no real adapter or async worker yet. Typed wire decoding, bounded async
+worker channels and socket orchestration remain later steps. That plumbing is
+explicitly deferred rather than hidden behind unused dependencies. The fixture
+tools are compatibility tooling, not a second OSC parser or production transport.
