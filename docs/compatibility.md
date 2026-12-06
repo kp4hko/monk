@@ -119,7 +119,14 @@ the contract and headless tests. Verified-incarnation tests do not certify stock
 cmux respawn: unverified incarnations cannot be acknowledged and explicitly lack
 replacement-safe focus. The preview can still resolve exact surface UUID routes.
 
-The app has no real adapter or async worker yet. Typed wire decoding, bounded async
-worker channels and socket orchestration remain later steps. That plumbing is
-explicitly deferred rather than hidden behind unused dependencies. The fixture
-tools are compatibility tooling, not a second OSC parser or production transport.
+Step 3's headless request transport, per-connection authentication, source-derived
+socket discovery and all-window topology are implemented; see [cmux client](cmux-client.md).
+Typed wire decoding and fake Unix-server regression tests use the pinned contract
+and sanitized live inventory fixture. The user subsequently confirmed the native
+Rust-client checklist passed: workspace checks, multi-window/workspace inventory,
+implicit discovery from an external terminal, exclusive missing-path handling,
+denial and Password-required reporting. See the client note for evidence limits.
+Finder-launched app discovery and live Rust Password login/revocation remain pending.
+The app is not wired to the adapter; stream subscription/reconciliation, bounded
+async worker channels and app orchestration remain later steps. The fixture tools
+remain compatibility tooling, not a second OSC parser.

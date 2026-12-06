@@ -21,14 +21,18 @@ Replacement-safe respawn identity is explicitly unsupported/gated, not passed.
 ## Workspace commands
 
 The workspace separates `monk-core` (headless state), `monk-cmux`
-(headless adapter), and `monk-app` (macOS Rune UI). Core/adapter implementations
-arrive in later steps; the current tests are scaffolding smoke checks only.
+(headless adapter), and `monk-app` (macOS Rune UI). Step 2's core reducer and
+step 3's request/authentication/topology client have headless regression tests.
+See [core state](docs/core-state.md) and [cmux client](docs/cmux-client.md).
+The app is still an empty shell, not wired to the adapter.
 
 ```sh
 # From the repository root:
 cargo metadata --locked --no-deps --format-version 1
 cargo fmt --all -- --check
 cargo test --locked -p monk-core -p monk-cmux
+# Read-only cmux inventory (Automation mode; no credential arguments):
+cargo run --locked -p monk-cmux --example inventory -- --socket /absolute/cmux.sock
 # On macOS 14+:
 cargo build --locked -p monk-app --bin monk-app
 ./scripts/package-macos.sh
@@ -50,7 +54,10 @@ or a production distribution pipeline. Locked builds do not promise byte-for-byt
 reproducibility across different SDKs or toolchains.
 
 The planned app is a live preview, not complete status coverage: quiet existing
-cmux sessions can remain unknown. Reducers, production transport/worker channels,
+cmux sessions can remain unknown. Event streaming/recovery, app worker channels,
 full keyboard panel and exact-surface focus still require later implementation.
+The Rust client's native inventory/access checklist passes by user confirmation;
+Finder-launched app discovery and live Rust Password login/revocation remain
+pending. Fake-server tests alone are not a live compatibility claim.
 Broader recovery/UI/focus acceptance tests remain outstanding; the baseline does
 not imply complete coverage or safe terminal-incarnation detection.

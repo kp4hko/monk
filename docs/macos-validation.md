@@ -74,6 +74,17 @@ if Rune requires resources/frameworks, packaging them is an additional gate.
 | Respawn identity | Determine replacement/incarnation contract; reused surface UUID must not inherit records or acknowledgements. If indistinguishable, document and gate as unsupported, not passed | RESOLVED AS UNSUPPORTED — installed-build source verified; explicit compatibility gate documented in compatibility.md. No live respawn or replacement-safe identity pass claimed |
 | Packaged empty shell | Build/sign/verify bundle; launch normally without cmux shell environment; no Dock icon; remains alive with panel closed; Quit works | PASS — automated build/sign/verify plus user-reported shell smoke; final lint-only rebuild not interactively retested |
 
+## Step 3 Rust-client smoke validation
+
+The user confirmed all checks in the external-terminal checklist passed as
+expected: native workspace tests/Clippy/formatting, explicit multi-window/workspace
+terminal inventory and browser filtering, implicit discovery, missing explicit
+path without fallback, restricted-access denial and Password-required reporting.
+See [cmux client](cmux-client.md) for scope and provenance. No new environment
+manifest or raw captures were supplied. This is not a Finder-launched app test,
+a successful live Rust Password login/revocation test, or a full inventory
+lifecycle/respawn pass. Those cases and the grouped delivery matrix remain open.
+
 ## Required native matrix (plan step 7)
 
 Every case in a grouped row must receive its own result/evidence before that row

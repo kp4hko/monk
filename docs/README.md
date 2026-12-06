@@ -5,6 +5,8 @@
 - [Design](DESIGN.md) — product contract and architecture.
 - [Delivery 1 implementation plan](PLAN-01-RUST-RUNE-CMUX-SPIKE.md) — steps 0–7.
 - [Step 0 compatibility baseline](compatibility.md) — tested pins, closure decision and unsupported respawn-identity gate.
+- [Core state](core-state.md) — step 2 reducer, coverage and attention boundary.
+- [cmux client](cmux-client.md) — step 3 transport/authentication/topology, headless command and pending native validation.
 
 ## Validation and evidence
 
