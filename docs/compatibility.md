@@ -126,7 +126,18 @@ and sanitized live inventory fixture. The user subsequently confirmed the native
 Rust-client checklist passed: workspace checks, multi-window/workspace inventory,
 implicit discovery from an external terminal, exclusive missing-path handling,
 denial and Password-required reporting. See the client note for evidence limits.
-Finder-launched app discovery and live Rust Password login/revocation remain pending.
-The app is not wired to the adapter; stream subscription/reconciliation, bounded
-async worker channels and app orchestration remain later steps. The fixture tools
-remain compatibility tooling, not a second OSC parser.
+Finder-launched packaged-app discovery remains pending. Live Rust Password login,
+independent stream authentication, observer reconciliation and revocation now pass.
+Step 4's stream subscription/reconciliation and bounded worker channels are now
+implemented. Native chunk/lifecycle, same-boot replay, retention gap, workspace and
+cross-window moves, closure, restart, Password-mode observation/revocation and default-bound
+overflow/stress checks are recorded in
+[step-4 results](macos-step4-results-2026-12-06.md). The app is not yet wired to the adapter.
+A newly investigated pinned-server backpressure limitation can interrupt bulk replay;
+Monk conservatively invalidates coverage after three incomplete replay disconnects with
+no committed-prefix progress rather than looping forever or claiming continuity. See
+[stream backpressure](cmux-stream-backpressure.md). Delivery-wide native acceptance is
+not complete: an executed native overload probe returned EOF rather than explicit server
+slow-consumer signaling. That signaling gate remains unverified, not silently counted as a
+pass; deterministic end-to-end handling passes. The fixture tools remain compatibility
+tooling, not a second OSC parser.

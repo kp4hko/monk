@@ -18,12 +18,16 @@ pub struct Options {
     pub deadline: Duration,
     /// Maximum encoded bytes excluding the newline, for requests and replies.
     pub max_line_bytes: usize,
+    /// Optional macOS kernel peer-PID pin, checked before any request/auth bytes.
+    /// Other hosts reject a configured pin rather than silently ignoring it.
+    pub expected_peer_pid: Option<i32>,
 }
 impl Default for Options {
     fn default() -> Self {
         Self {
             deadline: Duration::from_secs(5),
             max_line_bytes: 1024 * 1024,
+            expected_peer_pid: None,
         }
     }
 }
@@ -70,11 +74,27 @@ impl RequestConnection {
         })
         .await?;
         verify_peer(&stream)?;
+        if let Some(expected) = options.expected_peer_pid
+            && (expected <= 0 || peer_pid(&stream)? != expected)
+        {
+            return Err(Error::Denied);
+        }
         Ok(Self {
             io: Some(BufReader::new(stream)),
             options,
             next_id: 1,
         })
+    }
+
+    /// Transfer the authenticated socket to the dedicated event transport.
+    pub(crate) fn into_stream(mut self) -> Result<BufReader<UnixStream>, Error> {
+        self.io.take().ok_or(Error::Disconnected)
+    }
+
+    /// Kernel peer identity for an explicitly trusted macOS credential prompt.
+    /// Does not by itself establish the executable identity of that process.
+    pub fn peer_process_id(&self) -> Result<i32, Error> {
+        peer_pid(self.io.as_ref().ok_or(Error::Disconnected)?.get_ref())
     }
 
     pub fn is_open(&self) -> bool {
@@ -90,7 +110,31 @@ impl RequestConnection {
         params: Value,
         cancel: &CancellationToken,
     ) -> Result<T, Error> {
-        self.send(method, &params, cancel).await
+        // Own the socket across both sends and admission waits: dropping this
+        // future must close it even while no wire request is outstanding.
+        let mut connection = Self {
+            io: self.io.take(),
+            options: self.options,
+            next_id: self.next_id,
+        };
+        let polling = matches!(method, "window.list" | "workspace.list" | "surface.list");
+        let result = bounded(self.options.deadline, cancel, async {
+            loop {
+                match connection.send(method, &params, cancel).await {
+                    Err(Error::RateLimited { retry_after_ms }) if polling => {
+                        tokio::time::sleep(Duration::from_millis(retry_after_ms)).await;
+                    }
+                    result => return result,
+                }
+            }
+        })
+        .await;
+        self.next_id = connection.next_id;
+        if matches!(result, Err(Error::Timeout | Error::Cancelled)) {
+            connection.close();
+        }
+        self.io = connection.io.take();
+        result
     }
 
     /// Authenticate this connection only. A second socket must call this too.
@@ -162,7 +206,8 @@ impl RequestConnection {
                 result,
                 Err(Error::AuthenticationRequired
                     | Error::AuthenticationFailed
-                    | Error::RequestFailed)
+                    | Error::RequestFailed
+                    | Error::RateLimited { .. })
             )
         {
             self.io = Some(io);
@@ -188,7 +233,7 @@ impl RequestConnection {
     }
 }
 
-async fn bounded<T>(
+pub(crate) async fn bounded<T>(
     deadline: Duration,
     cancel: &CancellationToken,
     future: impl std::future::Future<Output = Result<T, Error>>,
@@ -200,7 +245,27 @@ async fn bounded<T>(
     }
 }
 
-async fn read_line(io: &mut BufReader<UnixStream>, limit: usize) -> Result<Vec<u8>, Error> {
+pub(crate) async fn read_line(
+    io: &mut BufReader<UnixStream>,
+    limit: usize,
+) -> Result<Vec<u8>, Error> {
+    read_line_with_eof(io, limit, Error::Incompatible).await
+}
+
+/// Stream interruption within a line is recoverable via replay. Never decode
+/// the unfinished line as an event.
+pub(crate) async fn read_stream_line(
+    io: &mut BufReader<UnixStream>,
+    limit: usize,
+) -> Result<Vec<u8>, Error> {
+    read_line_with_eof(io, limit, Error::Disconnected).await
+}
+
+async fn read_line_with_eof(
+    io: &mut BufReader<UnixStream>,
+    limit: usize,
+    partial_eof: Error,
+) -> Result<Vec<u8>, Error> {
     let mut line = Vec::new();
     loop {
         let available = io.fill_buf().await.map_err(io_error)?;
@@ -208,7 +273,7 @@ async fn read_line(io: &mut BufReader<UnixStream>, limit: usize) -> Result<Vec<u
             return Err(if line.is_empty() {
                 Error::Disconnected
             } else {
-                Error::Incompatible
+                partial_eof
             });
         }
         let end = available.iter().position(|b| *b == b'\n');
@@ -251,6 +316,15 @@ fn decode_reply<T: DeserializeOwned>(line: &[u8], id: u64) -> Result<T, Error> {
                 "auth_failed" => Error::AuthenticationFailed,
                 "access_denied" | "permission_denied" => Error::Denied,
                 "method_not_found" => Error::Incompatible,
+                "rate_limited" => {
+                    let retry_after_ms = error
+                        .get("data")
+                        .and_then(|data| data.get("retry_after_ms"))
+                        .and_then(Value::as_u64)
+                        .filter(|delay| (1..=30_000).contains(delay))
+                        .ok_or(Error::Incompatible)?;
+                    Error::RateLimited { retry_after_ms }
+                }
                 _ => Error::RequestFailed,
             })
         }
@@ -258,7 +332,7 @@ fn decode_reply<T: DeserializeOwned>(line: &[u8], id: u64) -> Result<T, Error> {
     }
 }
 
-fn io_error(error: io::Error) -> Error {
+pub(crate) fn io_error(error: io::Error) -> Error {
     match error.kind() {
         io::ErrorKind::PermissionDenied => Error::Denied,
         _ => Error::Disconnected,
@@ -269,6 +343,16 @@ fn connect_error(error: io::Error) -> Error {
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => Error::Absent,
         _ => io_error(error),
     }
+}
+
+#[cfg(target_os = "macos")]
+fn peer_pid(stream: &UnixStream) -> Result<i32, Error> {
+    nix::sys::socket::getsockopt(stream, nix::sys::socket::sockopt::LocalPeerPid)
+        .map_err(|_| Error::Denied)
+}
+#[cfg(not(target_os = "macos"))]
+fn peer_pid(_: &UnixStream) -> Result<i32, Error> {
+    Err(Error::InvalidConfiguration)
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]

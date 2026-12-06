@@ -118,6 +118,22 @@ were supplied. The intended baseline remains the pinned combination above.
 Step 3's headless real-client inventory/access smoke gate is user-confirmed.
 This does not certify stream health or complete status coverage. Still pending:
 Finder-launched packaged-app discovery/access once the app is wired to the adapter,
-and successful Rust Password login, bad-password and revocation tests once secure
-input exists. The earlier Python/native Password results remain evidence for the
-pinned contract, not a live Rust authentication pass. Steps 4–7 remain separate.
+while native Rust Password login, bad-password, independent stream authentication,
+observer reconciliation and revocation now pass through the development-only
+`check_password` example below. See `macos-step4-results-2026-12-06.md` for the native
+fixed-outcome evidence. Packaged-app validation remains separate.
+
+### Interactive Rust Password-mode check
+
+Manually select Password access in cmux, using a password you know. From an external
+terminal, run `cargo run --locked -p monk-cmux --example check_password`. Never paste
+credentials into chat or put them in environment variables/arguments. The example verifies
+the socket peer's executable before prompting, then pins every later socket to that
+kernel-reported PID before any credential can be sent. It uses the existing fail-closed
+Python getpass input routine through an anonymous pipe; all actual socket operations are Rust.
+It tests unauthenticated rejection, one deliberately wrong password, independent request/
+stream authentication, heartbeat and the full observer. Follow its prompt to manually
+restore Automation access, then press Enter to test revocation of the two old connections
+and fresh unauthenticated Automation access. Only fixed diagnostic outcomes reach stdout;
+the password prompt is on the controlling terminal and never echoed. The probe never changes
+settings or retrieves stored credentials.

@@ -72,6 +72,38 @@ async fn bounded<T>(future: impl Future<Output = T>) -> T {
         .expect("fake socket operation stalled")
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn peer_pid_pin_accepts_exact_server_and_rejects_mismatch_before_writing() {
+    let socket = Socket::new();
+    let connection = socket
+        .connect(Options {
+            expected_peer_pid: Some(std::process::id() as i32),
+            ..Options::default()
+        })
+        .await;
+    assert_eq!(
+        connection.peer_process_id().unwrap(),
+        std::process::id() as i32
+    );
+    let mut peer = socket.accept().await;
+    drop(connection);
+    let mut byte = [0];
+    assert_eq!(bounded(peer.read(&mut byte)).await.unwrap(), 0);
+    let result = bounded(RequestConnection::connect(
+        &socket.path,
+        Options {
+            expected_peer_pid: Some(i32::MAX),
+            ..Options::default()
+        },
+        &CancellationToken::new(),
+    ))
+    .await;
+    assert!(matches!(result, Err(Error::Denied)));
+    let mut peer = socket.accept().await;
+    assert_eq!(bounded(peer.read(&mut byte)).await.unwrap(), 0);
+}
+
 async fn read_request(peer: &mut BufReader<UnixStream>) -> Value {
     let mut line = String::new();
     assert!(bounded(peer.read_line(&mut line)).await.unwrap() > 0);
@@ -103,6 +135,223 @@ async fn assert_closed(conn: &mut RequestConnection) {
             .await,
         Err(Error::Disconnected)
     );
+}
+
+async fn rate_limit(peer: &mut BufReader<UnixStream>, request: &Value, data: Value) {
+    let error = json!({
+        "id": request["id"], "ok": false,
+        "error": {"code": "rate_limited", "message": "untrusted server text", "data": data}
+    });
+    bounded(peer.get_mut().write_all(format!("{error}\n").as_bytes()))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn polling_rate_limits_wait_and_retry_same_params_with_fresh_ids() {
+    for method in ["window.list", "workspace.list", "surface.list"] {
+        let socket = Socket::new();
+        let mut conn = socket.connect(Options::default()).await;
+        let mut peer = socket.accept().await;
+        let params = json!({"window_id": id(1), "workspace_id": id(2)});
+        let expected = params.clone();
+        let server = tokio::spawn(async move {
+            for (index, delay) in [20, 35].into_iter().enumerate() {
+                let request = read_request(&mut peer).await;
+                assert_eq!(
+                    request,
+                    json!({"id": index * 2 + 1, "method": method, "params": expected})
+                );
+                let sent = tokio::time::Instant::now();
+                rate_limit(&mut peer, &request, json!({"retry_after_ms": delay})).await;
+                // No retry may arrive before the full admission delay.
+                let next = read_request(&mut peer).await;
+                assert!(sent.elapsed() >= Duration::from_millis(delay));
+                assert_eq!(
+                    next,
+                    json!({"id": index * 2 + 2, "method": method, "params": expected})
+                );
+                reply(&mut peer, &next, json!({"done": true})).await;
+            }
+            let request = read_request(&mut peer).await;
+            assert_eq!(request["id"], 5);
+            reply(&mut peer, &request, json!({})).await;
+        });
+        let cancel = CancellationToken::new();
+        for _ in 0..2 {
+            assert_eq!(
+                bounded(conn.request::<Value>(method, params.clone(), &cancel)).await,
+                Ok(json!({"done": true}))
+            );
+        }
+        assert_eq!(
+            bounded(conn.request::<Value>("unused", json!({}), &cancel)).await,
+            Ok(json!({}))
+        );
+        assert!(conn.is_open());
+        bounded(server).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn malformed_rate_limit_hints_fail_closed() {
+    for data in [
+        Value::Null,
+        json!({}),
+        json!([]),
+        json!({"retry_after_ms": null}),
+        json!({"retry_after_ms": "100"}),
+        json!({"retry_after_ms": true}),
+        json!({"retry_after_ms": 1.5}),
+        json!({"retry_after_ms": 100.0}),
+        json!({"retry_after_ms": -1}),
+        json!({"retry_after_ms": 0}),
+        json!({"retry_after_ms": 30_001}),
+        json!({"retry_after_ms": u64::MAX}),
+    ] {
+        let socket = Socket::new();
+        let mut conn = socket.connect(Options::default()).await;
+        let mut peer = socket.accept().await;
+        let server = tokio::spawn(async move {
+            let request = read_request(&mut peer).await;
+            rate_limit(&mut peer, &request, data).await;
+            eof(&mut peer).await;
+        });
+        assert_eq!(
+            bounded(conn.request::<Value>("window.list", json!({}), &CancellationToken::new()))
+                .await,
+            Err(Error::Incompatible)
+        );
+        assert_closed(&mut conn).await;
+        bounded(server).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn persistent_polling_rate_limit_has_one_total_deadline() {
+    let socket = Socket::new();
+    let deadline = Duration::from_millis(150);
+    let mut conn = socket
+        .connect(Options {
+            deadline,
+            ..Options::default()
+        })
+        .await;
+    let mut peer = socket.accept().await;
+    let server = tokio::spawn(async move {
+        for expected_id in 1..=3 {
+            let request = read_request(&mut peer).await;
+            assert_eq!(request["id"], expected_id);
+            rate_limit(&mut peer, &request, json!({"retry_after_ms": 60})).await;
+        }
+        eof(&mut peer).await;
+    });
+    let started = tokio::time::Instant::now();
+    assert_eq!(
+        bounded(conn.request::<Value>("window.list", json!({}), &CancellationToken::new())).await,
+        Err(Error::Timeout)
+    );
+    assert!(started.elapsed() >= deadline);
+    assert!(started.elapsed() < Duration::from_millis(500));
+    assert_closed(&mut conn).await;
+    bounded(server).await.unwrap();
+}
+
+#[tokio::test]
+async fn cancellation_during_admission_wait_closes_socket() {
+    let socket = Socket::new();
+    let mut conn = socket.connect(Options::default()).await;
+    let mut peer = socket.accept().await;
+    let cancel = CancellationToken::new();
+    let server_cancel = cancel.clone();
+    let server = tokio::spawn(async move {
+        let request = read_request(&mut peer).await;
+        rate_limit(&mut peer, &request, json!({"retry_after_ms": 30_000})).await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        server_cancel.cancel();
+        eof(&mut peer).await;
+    });
+    assert_eq!(
+        bounded(conn.request::<Value>("surface.list", json!({}), &cancel)).await,
+        Err(Error::Cancelled)
+    );
+    assert_closed(&mut conn).await;
+    bounded(server).await.unwrap();
+}
+
+#[tokio::test]
+async fn dropping_request_during_admission_wait_closes_socket() {
+    let socket = Socket::new();
+    let mut conn = socket.connect(Options::default()).await;
+    let mut peer = socket.accept().await;
+    let (sent, received) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        let request = read_request(&mut peer).await;
+        rate_limit(&mut peer, &request, json!({"retry_after_ms": 30_000})).await;
+        sent.send(()).unwrap();
+        eof(&mut peer).await;
+    });
+    let cancel = CancellationToken::new();
+    {
+        let request = conn.request::<Value>("workspace.list", json!({}), &cancel);
+        tokio::pin!(request);
+        tokio::select! {
+            _ = async {
+                bounded(received).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            } => {},
+            _ = &mut request => panic!("request completed during admission wait"),
+        }
+    }
+    assert_closed(&mut conn).await;
+    bounded(server).await.unwrap();
+}
+
+#[tokio::test]
+async fn non_polling_methods_never_retry_and_rate_limit_reply_preserves_framing() {
+    for method in [
+        "workspace.create",
+        "surface.send_text",
+        "surface.focus",
+        "auth.login",
+        "system.capabilities",
+    ] {
+        for retry_after_ms in [1, 30_000] {
+            let socket = Socket::new();
+            let mut conn = socket.connect(Options::default()).await;
+            let mut peer = socket.accept().await;
+            let server = tokio::spawn(async move {
+                let request = read_request(&mut peer).await;
+                rate_limit(
+                    &mut peer,
+                    &request,
+                    json!({"retry_after_ms": retry_after_ms}),
+                )
+                .await;
+                let next = read_request(&mut peer).await;
+                assert_eq!(next, json!({"id": 2, "method": "unused", "params": {}}));
+                reply(&mut peer, &next, json!({})).await;
+            });
+            let error = Error::RateLimited { retry_after_ms };
+            assert_eq!(
+                bounded(conn.request::<Value>(method, json!({}), &CancellationToken::new())).await,
+                Err(error)
+            );
+            assert_eq!(error.health(), monk_core::Health::Disconnected);
+            assert_eq!(
+                error.message(),
+                Error::RateLimited { retry_after_ms: 99 }.message()
+            );
+            assert!(!error.to_string().contains("untrusted"));
+            assert!(conn.is_open());
+            assert_eq!(
+                bounded(conn.request::<Value>("unused", json!({}), &CancellationToken::new()))
+                    .await,
+                Ok(json!({}))
+            );
+            bounded(server).await.unwrap();
+        }
+    }
 }
 
 fn id(n: u128) -> Uuid {
@@ -229,6 +478,7 @@ async fn malformed_envelopes_required_fields_and_correlation_fail_closed() {
         r#"{"id":1,"ok":false}"#,
         r#"{"id":1,"ok":false,"error":{}}"#,
         r#"{"id":1,"ok":false,"error":{"code":42}}"#,
+        r#"{"id":1,"ok":false,"error":{"code":"rate_limited"}}"#,
         r#"{"id":2,"ok":true,"result":{}}"#,
         r#"{"id":"1","ok":true,"result":{}}"#,
         r#"{"id":null,"ok":true,"result":{}}"#,

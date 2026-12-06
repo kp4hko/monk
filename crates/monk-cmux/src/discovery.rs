@@ -5,7 +5,8 @@
 //! sockets and per-variant /tmp markers. Tagged variants are found via markers.
 //! Application Support is deliberately not probed: this pin moved sockets out
 //! of it to avoid macOS cross-application data-access prompts.
-//! Implicit discovery has NOT been validated on native macOS.
+//! Implicit discovery passed the step-4 native smoke check on the recorded host;
+//! other installations/variants still need their own validation.
 //! No environment variables, credentials, connection probes, or logging are used.
 //!
 //! Filesystem checks are advisory: the transport must authenticate the connected

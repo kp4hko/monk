@@ -1,9 +1,15 @@
-//! Headless request transport and sequential inventory for cmux 0.65.2 build 113.
-//! Inventory is not a status baseline. Stream/reconciliation belongs to step 4.
+//! Headless transport, inventory and live-preview observation for cmux 0.65.2.
+//! Inventory and stream health never establish a status baseline.
 #![forbid(unsafe_code)]
 
 #[cfg(unix)]
 pub mod discovery;
+#[cfg(unix)]
+pub mod observer;
+#[cfg(unix)]
+pub mod reconcile;
+#[cfg(unix)]
+pub mod stream;
 #[cfg(unix)]
 pub mod topology;
 #[cfg(unix)]
@@ -20,7 +26,12 @@ pub enum Error {
     Denied,
     AuthenticationRequired,
     AuthenticationFailed,
+    /// Unsupported wire/acknowledgement/topology schema; requires user action.
     Incompatible,
+    /// Lost stream semantics or snapshot coherence. Disconnect, invalidate coverage,
+    /// and retry from the committed cursor; the observer retries automatically.
+    /// Unlike `Incompatible`, this maps to `Health::Disconnected`.
+    SynchronizationLost,
     Disconnected,
     Timeout,
     Cancelled,
@@ -28,6 +39,10 @@ pub enum Error {
     InvalidConfiguration,
     Ambiguous,
     RequestFailed,
+    /// Per-connection admission backpressure with a validated server delay.
+    RateLimited {
+        retry_after_ms: u64,
+    },
 }
 
 impl Error {
@@ -56,6 +71,9 @@ impl Error {
                 "cmux authentication failed. Check your password and cmux settings."
             }
             Self::Incompatible => "Unsupported cmux response. Use the validated cmux release.",
+            Self::SynchronizationLost => {
+                "cmux synchronization lost. Reconnecting to recover status."
+            }
             Self::Disconnected => "cmux disconnected. Reconnect after checking cmux is running.",
             Self::Timeout => "cmux did not respond before the deadline. Reconnect to retry.",
             Self::Cancelled => "cmux operation cancelled. Reconnect to continue.",
@@ -67,6 +85,7 @@ impl Error {
             }
             Self::Ambiguous => "Multiple cmux sockets found. Choose an explicit socket path.",
             Self::RequestFailed => "cmux rejected the request. Refresh topology before retrying.",
+            Self::RateLimited { .. } => "cmux request rate limited. Retry after waiting.",
         }
     }
 }
