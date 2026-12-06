@@ -1,0 +1,87 @@
+{
+  "provenance": "live allowlisted sequential topology queries; not atomic or a status baseline",
+  "runtime": {
+    "version": "0.65.2",
+    "build": "113",
+    "source_revision": "12023d89feb5425c766ba05e8d8e4cfc176e3991"
+  },
+  "sanitization": "IDs consistently mapped to UUID-shaped aliases; titles, paths, commands, credentials and unknown fields omitted; no mapping saved",
+  "capabilities": {
+    "protocol": "cmux-socket",
+    "version": 2,
+    "access_mode": "automation",
+    "required_methods": {
+      "window.list": true,
+      "workspace.list": true,
+      "surface.list": true,
+      "surface.focus": true,
+      "surface.respawn": true
+    }
+  },
+  "responses": [
+    {
+      "method": "window.list",
+      "params": {},
+      "result": {
+        "windows": [
+          {
+            "id": "00000000-0000-0000-0000-000000000001"
+          }
+        ]
+      }
+    },
+    {
+      "method": "workspace.list",
+      "params": {
+        "window_id": "00000000-0000-0000-0000-000000000001"
+      },
+      "result": {
+        "workspaces": [
+          {
+            "id": "00000000-0000-0000-0000-000000000002"
+          },
+          {
+            "id": "00000000-0000-0000-0000-000000000003"
+          }
+        ]
+      }
+    },
+    {
+      "method": "surface.list",
+      "params": {
+        "window_id": "00000000-0000-0000-0000-000000000001",
+        "workspace_id": "00000000-0000-0000-0000-000000000002"
+      },
+      "result": {
+        "surfaces": [
+          {
+            "id": "00000000-0000-0000-0000-000000000004",
+            "pane_id": "00000000-0000-0000-0000-000000000005",
+            "type": "terminal"
+          },
+          {
+            "id": "00000000-0000-0000-0000-000000000006",
+            "pane_id": "00000000-0000-0000-0000-000000000007",
+            "type": "terminal"
+          }
+        ]
+      }
+    },
+    {
+      "method": "surface.list",
+      "params": {
+        "window_id": "00000000-0000-0000-0000-000000000001",
+        "workspace_id": "00000000-0000-0000-0000-000000000003"
+      },
+      "result": {
+        "surfaces": [
+          {
+            "id": "00000000-0000-0000-0000-000000000008",
+            "pane_id": "00000000-0000-0000-0000-000000000009",
+            "type": "terminal"
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,33 @@
+[workspace]
+resolver = "3"
+members = ["crates/monk-core", "crates/monk-cmux", "crates/monk-app"]
+default-members = ["crates/monk-core", "crates/monk-cmux"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+publish = false
+
+[workspace.dependencies]
+monk-core = { path = "crates/monk-core" }
+monk-cmux = { path = "crates/monk-cmux" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "a990f2b9ad5f2644a9b69ee7c245f4829a0343c5", default-features = false, features = ["accessibility", "embedded-fonts", "metal-backend"] }
+
+# Rust 1.95's stripping can misalign Mach-O proc-macro dylibs, which newer
+# macOS loaders reject as E0463. Build-time artifacts never ship in the app.
+# https://github.com/rust-lang/rust/issues/157750
+[profile.release.build-override]
+strip = "none"
+
+# All patches from the candidate Rune workspace; Cargo does not inherit these.
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "a990f2b9ad5f2644a9b69ee7c245f4829a0343c5" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "a990f2b9ad5f2644a9b69ee7c245f4829a0343c5" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "a990f2b9ad5f2644a9b69ee7c245f4829a0343c5" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "a990f2b9ad5f2644a9b69ee7c245f4829a0343c5" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "a990f2b9ad5f2644a9b69ee7c245f4829a0343c5" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "a990f2b9ad5f2644a9b69ee7c245f4829a0343c5" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "a990f2b9ad5f2644a9b69ee7c245f4829a0343c5" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "a990f2b9ad5f2644a9b69ee7c245f4829a0343c5" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "a990f2b9ad5f2644a9b69ee7c245f4829a0343c5" }

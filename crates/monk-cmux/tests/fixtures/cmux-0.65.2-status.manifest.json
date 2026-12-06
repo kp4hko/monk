@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "provenance": "live cmux events produced by user-run synthetic OSC 7501 reports",
+  "capture_date": "2026-12-06",
+  "runtime": {"name": "cmux", "version": "0.65.2", "build": "113", "source_revision": "12023d89feb5425c766ba05e8d8e4cfc176e3991"},
+  "host": {"os": "macOS", "version": "27.2.1", "build": "26B131", "architecture": "arm64"},
+  "access_mode": "automation",
+  "origin": "live subscription started before reports; ack replay_count=0; resume gap=false",
+  "scenario": "root-child, progress replacement, subtree/root clear, 0/1/32/33/256 records",
+  "generator": "scripts/cmux-status-fixtures.py",
+  "capture_tool": "scripts/capture-cmux-compat.py",
+  "fixture": "cmux-0.65.2-status.jsonl",
+  "sha256": "fe3df506c19be7a070beba57f9a65a57835b19acd493e760a8acccb12824b95a",
+  "full_capture": {"event_frames": 1233, "complete_snapshots": 336},
+  "retained_subset": {"ack_frames": 1, "event_frames": 24, "complete_snapshots": 16},
+  "sanitization": [
+    "Only the uniquely marked disposable terminal was selected; other terminals were ignored.",
+    "Only known synthetic record IDs were retained. No raw API responses were persisted.",
+    "Surface and boot IDs are fixed pseudonyms; snapshot IDs are capture-local pseudonyms.",
+    "Window/workspace/pane routes, timestamps, text and unknown fields were omitted.",
+    "Record kind was retained only for null/permission/question/auth; all other values were projected to unknown. Thus unknown does not establish a wire-level kind value or absence.",
+    "Sequence and updated_seq values remain numeric ordering metadata, not timestamps.",
+    "The fixture retains complete selected snapshots in original order; selection introduces valid sequence gaps. It is not a continuous replay trace."
+  ],
+  "limitations": [
+    "Source pin is supported by installed CMUXCommit and official v0.65.2.2 metadata, not binary reproducibility attestation; see docs/cmux-0.65.2-source.md.",
+    "No recovery, lifecycle cleanup, focus, respawn or Monk adapter behavior is demonstrated.",
+    "The user-run generator explicitly clears the terminal at the end, so the final empty set is not evidence of prompt/exit cleanup."
+  ]
+}

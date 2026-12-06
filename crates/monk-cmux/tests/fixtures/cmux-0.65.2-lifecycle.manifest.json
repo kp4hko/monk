@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "provenance": "live cmux events produced by user-run synthetic OSC 7501 reports",
+  "capture_date": "2026-12-06",
+  "runtime": {
+    "name": "cmux",
+    "version": "0.65.2",
+    "build": "113",
+    "source_revision": "12023d89feb5425c766ba05e8d8e4cfc176e3991"
+  },
+  "host": {
+    "os": "macOS",
+    "version": "27.2.1",
+    "build": "26B131",
+    "architecture": "arm64"
+  },
+  "access_mode": "automation",
+  "origin": "live subscription started before reports; ack replay_count=0; resume gap=false",
+  "scenario": "user-run child command returns to prompt; subsequent user refocus of same terminal",
+  "generator": "scripts/cmux-lifecycle-fixture.py",
+  "capture_tool": "scripts/capture-cmux-compat.py",
+  "fixture": "cmux-0.65.2-lifecycle.jsonl",
+  "sha256": "531b27baa95b2523bfb107b2083222835aef107fd68a4ed6aedcbf47306a26d9",
+  "full_capture": {
+    "event_frames": 9,
+    "complete_snapshots": 9
+  },
+  "retained_subset": {
+    "ack_frames": 1,
+    "event_frames": 9,
+    "complete_snapshots": 9
+  },
+  "sanitization": [
+    "Only the uniquely marked disposable terminal was selected; other terminals were ignored.",
+    "Only known synthetic record IDs were retained. No raw API responses were persisted.",
+    "Surface and boot IDs are fixed pseudonyms; snapshot IDs are capture-local pseudonyms.",
+    "Window/workspace/pane routes, timestamps, text and unknown fields were omitted.",
+    "Record kind was retained only for null/permission/question/auth; all other values were projected to unknown. Thus unknown does not establish a wire-level kind value or absence.",
+    "Sequence and updated_seq values remain numeric ordering metadata, not timestamps.",
+    "All captured target status events retained in original order; sequence gaps can reflect the name filter. No topology events retained."
+  ],
+  "limitations": [
+    "Source pin is supported by installed CMUXCommit and official v0.65.2.2 metadata, not binary reproducibility attestation; see docs/cmux-0.65.2-source.md.",
+    "The child Python command returned to the shell prompt; attached-terminal-process exit was not tested.",
+    "Focus dismissal was initiated by the user, not the Monk app or surface.focus RPC.",
+    "No restart, recovery, terminal respawn or acknowledgement isolation is demonstrated."
+  ]
+}

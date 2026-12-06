@@ -1,0 +1,56 @@
+# Monk
+
+A planned macOS 14+ menu-bar live preview of stock cmux terminal status, using
+Rust and Rune. See the [design](docs/DESIGN.md),
+[delivery plan](docs/PLAN-01-RUST-RUNE-CMUX-SPIKE.md), and
+[documentation index](docs/README.md).
+
+## Current state
+
+**Step 0's limited compatibility baseline is closed; step 1's scaffold exit passes.**
+This is a validated empty accessory shell and compatibility tooling, **not a working
+session monitor**. The three-crate workspace, pinned Rune/toolchain/patches/lockfile,
+macOS packaging, native Rune examples and external cmux access checks have been
+exercised. Sanitized live status/chunk, topology and lifecycle evidence is retained;
+Password authentication and mode-change revocation pass.
+
+See [compatibility.md](docs/compatibility.md) for the exact tested combination and
+scope, and [macOS validation](docs/macos-validation.md) for remaining delivery tests.
+Replacement-safe respawn identity is explicitly unsupported/gated, not passed.
+
+## Workspace commands
+
+The workspace separates `monk-core` (headless state), `monk-cmux`
+(headless adapter), and `monk-app` (macOS Rune UI). Core/adapter implementations
+arrive in later steps; the current tests are scaffolding smoke checks only.
+
+```sh
+# From the repository root:
+cargo metadata --locked --no-deps --format-version 1
+cargo fmt --all -- --check
+cargo test --locked -p monk-core -p monk-cmux
+# On macOS 14+:
+cargo build --locked -p monk-app --bin monk-app
+./scripts/package-macos.sh
+```
+
+Packaging requires native Rust/Cargo, Xcode command-line tools, and Python 3.
+The script resolves the repository root itself, obtains the target directory
+from Cargo metadata, and builds the native `monk-app` release binary with
+`--locked` and deployment target 14.0. It expects existing committed dependency
+pins; it does not create them. A custom Cargo target directory is respected.
+
+Each invocation creates a fresh `monk-package.XXXXXX/Monk.app` under the Cargo
+target directory and prints its exact path and launch command. No destination
+argument is accepted and no existing app is overwritten. Bundle metadata uses
+`dev.monk.app`, `LSUIElement`, the package version's numeric major.minor.patch,
+and build number 1 (override with `MONK_BUILD_NUMBER=2`). Signing is local
+**ad-hoc**, followed by strict signature verification; it is not notarization
+or a production distribution pipeline. Locked builds do not promise byte-for-byte
+reproducibility across different SDKs or toolchains.
+
+The planned app is a live preview, not complete status coverage: quiet existing
+cmux sessions can remain unknown. Reducers, production transport/worker channels,
+full keyboard panel and exact-surface focus still require later implementation.
+Broader recovery/UI/focus acceptance tests remain outstanding; the baseline does
+not imply complete coverage or safe terminal-incarnation detection.

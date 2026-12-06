@@ -1,0 +1,10 @@
+[package]
+name = "monk-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+rune.workspace = true
+monk-core.workspace = true

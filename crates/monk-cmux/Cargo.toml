@@ -1,0 +1,9 @@
+[package]
+name = "monk-cmux"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+monk-core.workspace = true
