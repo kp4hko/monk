@@ -6,7 +6,7 @@ ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 fail() { printf 'package-macos: %s\n' "$*" >&2; exit 1; }
 
 [[ "$(uname -s)" == Darwin ]] || fail 'macOS 14+ is required.'
-for tool in cargo rustc python3 codesign plutil sw_vers xcrun; do
+for tool in cargo rustc python3 codesign plutil sw_vers xcrun git; do
     command -v "$tool" >/dev/null || fail "Required tool not found: $tool"
 done
 OS_VERSION="$(sw_vers -productVersion)"
@@ -73,5 +73,8 @@ PY
 plutil -lint "$APP/Contents/Info.plist"
 codesign --sign - "$APP"
 codesign --verify --strict --verbose=2 "$APP"
+# Hash the final signed executable, and keep evidence outside the sealed bundle.
+python3 "$ROOT/scripts/package-macos-evidence.py" "$ROOT" "$APP" "$HOST"
 printf '\nAd-hoc development bundle (not notarized): %s\n' "$APP"
+printf 'Build evidence (outside signed bundle): %s\n' "$OUT/build-evidence.json"
 printf 'Launch independently of cmux with: open "%s"\n' "$APP"

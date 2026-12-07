@@ -13,6 +13,9 @@
 
 ## Validation and evidence
 
+- [Step-7 exercise](step7-exercise.md) — reproducible packaging/build evidence, explicit synthetic scenarios and remaining native gates.
+- [Agent emission](agent-emission.md) — version-pinned native-emission research; no runtime-verified agents yet.
+
 - [Native test results](macos-test-results-2026-12-06.md) — automated checks and user-confirmed native behavior.
 - [Step-4 native checks](macos-step4-results-2026-12-06.md) — agent-run macOS tests, real read-only observation/reconnect, and pending interactive scenarios.
 - [macOS validation matrix](macos-validation.md) — baseline results and outstanding later-delivery gates.
@@ -35,7 +38,7 @@ Maintained probes, generators and verifiers live in `../scripts/`:
 - `capture-cmux-compat.py` — allowlisted synthetic-status capture.
 - `cmux-status-fixtures.py`, `cmux-lifecycle-fixture.py` — user-run reports in a disposable terminal.
 - `verify-cmux-compat.py` — verify retained status/lifecycle evidence.
-- `package-macos.sh` — build a local ad-hoc-signed Monk app.
+- `package-macos.sh` — build a local ad-hoc-signed Monk app and adjacent allowlisted `build-evidence.json`.
 
 Run tool commands from the repository root. See each script's help/docstring before
 use; report generators clear status only in the explicitly chosen test terminal.

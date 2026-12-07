@@ -1,4 +1,21 @@
-# macOS validation — steps 0/1 scaffold
+# macOS validation — Rust/Rune live preview
+
+## Step 7 implementation and current result
+
+Packaging and explicit synthetic scenarios are implemented. The packager now
+writes `build-evidence.json` beside the signed app, with allowlisted build metadata,
+Rune/lockfile pins and the final executable digest. See
+[step-7 exercise instructions](step7-exercise.md) and
+[agent-emission research](agent-emission.md). Neither synthetic reports nor source
+research establishes native agent emission.
+
+This implementation session runs on **Linux**, not macOS. Python tooling tests
+(29), workspace tests (135 plus one doctest; two opt-in native tests ignored),
+shell syntax and diff whitespace checks pass; changed packaging and synthetic timing have
+**not been executed natively**. Previous results below retain their original scope
+and provenance. Step 7 tooling is delivered; delivery-wide native acceptance is
+**not complete**. No new native passes are claimed.
+
 
 **Step 0 is closed for the limited preview baseline; step 1's scaffold exit passes.**
 Replacement-safe identity remains explicitly unsupported under the plan's gating
@@ -20,8 +37,8 @@ Headless panel/worker/placement tests pass. Following the macOS-only Clippy fixe
 the user reports native build/automated tests and packaged-app launch pass. This
 supersedes the earlier Linux Rune compilation limitation for the reported native
 checks; exact commands/logs and current environment details have not been attached.
-Step 6 exact-surface dispatch is now implemented, but native execution/input
-handoff on this changed build is UNRUN. Do not mark focus acceptance as passed.
+Step 6 exact-surface dispatch and cooperative native handoff were subsequently
+user-tested as described below; earlier UI results alone do not certify focus.
 See [focus implementation and contract](cmux-focus.md).
 
 ### Step 6 — complete for the user-tested limited preview
@@ -212,18 +229,20 @@ lifecycle/respawn pass. Those cases and the grouped delivery matrix remain open.
 ## Required native matrix (plan step 7)
 
 Every case in a grouped row must receive its own result/evidence before that row
-can pass. These later delivery gates are included for visibility, not claimed as
-implemented by the step 0/1 scaffold.
+can pass. **PARTIAL** means some prior cases passed, not that every listed case
+passed. Detailed per-case evidence and limitations are in the reports above and
+[step-4 results](macos-step4-results-2026-12-06.md). The step-7 changed tools still
+require a fresh packaged run with its build evidence attached.
 
 | Area | Required cases and acceptance | Status |
 | --- | --- | --- |
-| Access | Missing cmux; default denial; Automation; Password; bad password; revoked access; normal independent app launch, including Finder. Distinct actionable states; secrets redacted | UNRUN |
-| Inventory | Multiple windows/workspaces; identical labels; multiple surfaces in one pane; moves; closes; respawn. UUID routing; replacement cannot inherit state/acknowledgements | UNRUN |
-| Status | Root/child; blocked child + idle root; 0/1/32/33/256 records (verify actual chunk boundaries); replacement; clear subtree/root; real prompt/process exit; focus dismissal; absent progress. Atomic complete sets, no invented text or timeout | UNRUN |
-| Recovery | Disconnect; same-boot resume; retention gap; restart/boot change; incomplete chunks at every interruption boundary; local queue overflow; quiet unknown surface. Stale/unknown coverage remains explicit; health is not coverage | UNRUN |
-| UI | Closed-panel lifetime; tray click and configurable shortcut/conflict; search; fixed numbering 1–9 and arrow/Return navigation; Escape/focus loss; Retina/mixed scales; Spaces; VoiceOver. Verify tray anchoring/clamping, search focus and active-display fallback | UNRUN |
-| Focus | Exact surface (including shared pane); moved target; closed/replaced target; correct native window; inactive workspace/other window; minimized/fullscreen; Spaces. Observe actual foreground/input destination, not just RPC success; no fallback to another session | UNRUN |
-| Non-interference | No agent configuration or transcript access; no hooks/wrappers or injected shell commands; no session changes on Monk quit | UNRUN |
+| Access | Missing cmux; default denial; Automation; Password; bad password; revoked access; normal independent app launch, including Finder. Distinct actionable states; secrets redacted | PARTIAL: prior external probes/Rust client pass; packaged missing/reconnect and independent launch user-reported pass; packaged Password entry/revocation and explicit Finder case UNRUN |
+| Inventory | Multiple windows/workspaces; identical labels; multiple surfaces in one pane; moves; closes; respawn. UUID routing; replacement cannot inherit state/acknowledgements | PARTIAL: prior multi-window/workspace inventory and staged moves/closes pass; identical labels/shared-pane cases UNRUN; silent same-UUID respawn UNSUPPORTED |
+| Status | Root/child; blocked child + idle root; 0/1/32/33/256 records (verify actual chunk boundaries); replacement; clear subtree/root; real prompt/process exit; focus dismissal; absent progress. Atomic complete sets, no invented text or timeout | PARTIAL: prior live capture/verifier covers synthetic sets/chunks/replacement/clear, real prompt and focus dismissal; UI progress and blocked/done behavior user-reported pass. Attached terminal-process exit UNRUN; changed generator native rerun UNRUN |
+| Recovery | Disconnect; same-boot resume; retention gap; restart/boot change; incomplete chunks at every interruption boundary; local queue overflow; quiet unknown surface. Stale/unknown coverage remains explicit; health is not coverage | PARTIAL: prior headless native observer/replay checks pass including interruption boundaries, gap, restart, overflow and quiet unknown; packaged reconnect/quiet unknown user-reported pass. Packaged stale rendering and fault matrix UNRUN; explicit server slow-consumer signal unverified |
+| UI | Closed-panel lifetime; tray click and configurable shortcut/conflict; search; fixed numbering 1–9 and arrow/Return navigation; Escape/focus loss; Retina/mixed scales; Spaces; VoiceOver. Verify tray anchoring/clamping, search focus and active-display fallback | PARTIAL: step-5 user-reported basic interaction passes above; shortcut conflict, mixed scales/placement and display fallback UNRUN; VoiceOver SKIPPED by user, not passed |
+| Focus | Exact surface (including shared pane); moved target; closed/replaced target; correct native window; inactive workspace/other window; minimized/fullscreen; Spaces. Observe actual foreground/input destination, not just RPC success; no fallback to another session | PARTIAL: limited-preview step-6 user-reported gate passes above; shared-pane/identical-label, pending-request races and separate Spaces/fullscreen logs outstanding; silent replacement UNSUPPORTED |
+| Non-interference | No agent configuration or transcript access; no hooks/wrappers or injected shell commands; no session changes on Monk quit | PARTIAL: no-session/process-change on Monk quit user-reported PASS; tools are OSC-only by source/test, no agent integration added. Native agent runtime attribution/audit UNRUN |
 
 Synthetic reports must be run explicitly by the tester inside the chosen cmux
 terminal. Generator and capture/verification scripts now live under scripts/. Real lifecycle tests cannot
@@ -232,11 +251,12 @@ of committed logs. Opening/focusing the panel must not acknowledge blocked recor
 
 ## Target-agent emission investigation
 
-Not investigated. For each target program, record exact name/version, whether it
-emits OSC 7501 without hooks/config edits/wrappers, verification method, and
-limitations. Classify as **verified native**, **documented but untested**, or
-**no evidence**. Do not equate lack of investigation with lack of native support,
-or use missing native emission as permission to add an integration layer.
+See [agent-emission.md](agent-emission.md) for version-pinned public-source
+research, methods and limitations. Several agents have documented but untested
+native emitters; **none has execution-verified native emission in this work**.
+No explicit target list existed, so the report labels its bounded candidate set.
+No hooks, wrappers, agent configuration edits or integration layer were added.
+No evidence means unknown, not proven unsupported.
 
 ## Completion rule
 
