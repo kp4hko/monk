@@ -185,6 +185,72 @@ These expose runtime-specific agent state rather than a common OSC record contra
 
 Sources: [Orca CLI](https://orca.dev/docs/cli/reference), [Orca plugin API](https://github.com/stablyai/orca/blob/main/skill-guides/orca-plugin-authoring/references/host-api.md), [Orca events](https://github.com/stablyai/orca/blob/main/skill-guides/orca-plugin-authoring/references/events.md), [T3 external clients](https://github.com/pingdotgg/t3code/blob/main/docs/user/outside-agents.md), [T3 MCP contracts](https://github.com/pingdotgg/t3code/blob/main/packages/contracts/src/orchestratorMcp.ts).
 
+#### Zellij and tmux — multiplexer source candidates
+
+Evaluate `ZellijAdapter` and `TmuxAdapter` as direct sources, not merely OSC passthrough layers. Multiplexers own their panes' PTYs and can collect OSC 7501 independently of the outer terminal; a supported adapter could therefore monitor panes inside Ghostty even when Ghostty does not expose status. No PTY wrapper or agent hooks are inherently required. Pin and test supported releases rather than assuming upstream documentation matches installed builds.
+
+- **Zellij:** native OSC 7501 parsing and probe replies are documented. Verify whether external CLI/plugin APIs expose authoritative current OSC records, live changes, removal, and terminal lifecycle. Preserve raw reported status separately from Inbox states inferred from output, command duration, bells, and notifications; consuming those inferred states would require an explicit expansion of the OSC-only scope. If access requires a forwarding plugin, make installation and consent an explicit product decision rather than introducing a hidden bridge.
+- **tmux:** upstream documents `pane_program_state`, `pane_program_name`, and `pane_program_message` formats. Verify release availability and whether queries expose full root/child records, progress, blocked kind, and lifecycle semantics or only a per-pane summary. Evaluate control-mode format subscriptions and current-state queries for discovery and recovery. Subscriptions are rate-limited and may coalesce transitions; polling or format changes must not be presented as a lossless status event stream.
+- **Coverage and recovery:** test quiet panes that reported before Monk started, concurrent snapshot/update ordering, pane respawn, server restart, detach/reattach, and reconnect. Declare reduced field support and synchronization limitations explicitly; parsing OSC alone does not establish a complete external status API.
+- **Navigation:** identify sources by multiplexer instance and pane incarnation. Selecting an exact inner pane and raising its attached outer terminal window/tab are separate capabilities. Handle detached sessions and multiple attached clients explicitly; do not claim exact Ghostty navigation until a reliable route is verified.
+- **Nested sources:** when a multiplexer also forwards status to a monitored outer runtime, avoid counting the same work twice. Define source ownership and grouping explicitly rather than matching untrusted reported labels.
+
+Sources: [Zellij OSC 7501 and Inbox](https://zellij.dev/documentation/inbox.html#osc-7501), [Zellij compatibility](https://zellij.dev/documentation/compatibility.html), [tmux upstream manual](https://github.com/tmux/tmux/blob/master/tmux.1).
+
+#### Additional terminal emulators and runtimes — shared requirements
+
+The following candidates are researched from official documentation and upstream source, not local integration tests. OSC parsing, current-record access, live updates, and exact native-window focus are separate capabilities. Pin supported releases and inspect installed schemas before promising support; live documentation can describe unreleased builds. Keep adapters behind the existing interface. A PTY wrapper and an agent-specific compatibility layer remain outside the plan. TUIOS is a multiplexer/runtime source like Zellij and tmux, included below for its external status contract.
+
+**Promotion gates for every candidate:** discover quiet pre-existing reports without relaunching programs; recover after loss; distinguish unknown from confirmed empty; validate all exposed record fields and lifecycle behavior; prove OSC provenance or declare a scope change; test native navigation separately. Declare sampled status, reduced records, bridge requirements, and navigation limitations independently. Reuse complete-coverage acceptance tests where applicable; none of these candidates is supported merely because it appears in this research.
+
+#### TUIOS — direct records and sequenced runtime events
+
+- Runs on macOS inside an existing terminal and parses OSC 7501 itself, independently of that terminal's support. Its documentation identifies protocol revision 0.2; verify required revision 0.4 behavior rather than assuming parity.
+- `get-agent-state` and `list-agents` expose `program_status` records; OSC-derived aggregate state has `source: "program"`. A harness hook can override the aggregate while the OSC records remain readable. Consume those records, not hook-derived agent state or Inbox summaries.
+- The Unix-socket `subscribe` stream provides daemon-global `seq`, `boot_id`, lifecycle and `agent-state` events, bounded replay through `after_seq`, and explicit `gap` markers. Re-query current records after gaps or boot changes.
+- Verify that every record mutation, including a child, text, or progress change that leaves the aggregate unchanged, produces an observable invalidation. An aggregate-state event stream is not automatically a full record-change stream. Verify snapshot/event ordering; use reconciliation polling or label the limitation if necessary.
+- Validate exact inner-pane selection separately from raising the attached outer terminal, including detached sessions and multiple clients. Apply the duplicate-source policy in **Zellij and tmux — multiplexer source candidates** when TUIOS also reports a summary to a monitored host terminal.
+
+Sources: [program status and lifecycle](https://tuios.dev/docs/program-status), [event stream and recovery](https://tuios.dev/docs/control-protocol/event-stream), [repository and macOS installation](https://github.com/Gaurav-Gosain/tuios).
+
+#### Contour — direct daemon API, release-gated
+
+- The documented daemon control API exposes per-pane `programStatus` through `contour ls --json`, plus `pane.programStatusChanged`, pane creation/closure, and client attachment events through `contour events --follow --json`. In-process mode has no control socket; parsing there does not establish an external source.
+- Filter records by `origin: "program"`; integration/hook records share the status API but are outside Monk's OSC-only scope. The documented OSC implementation supports revision 0.4 with a 64-record limit, not the reference protocol's 256-record capacity.
+- Inspect `contour api list` / `describe` and connection grants. Token-authenticated reads of program status require `screen`, which also permits sensitive screen/block access; explain that permission instead of treating it as status-only access. The owner's Unix socket has broader authority.
+- On `events.dropped` or reconnect, invalidate baselines and re-query. Verify the snapshot/subscription boundary, status replacement semantics, daemon identity, and native macOS pane/window focus; do not infer replay guarantees from the presence of events.
+- The researched release notes place the daemon-first generation under 0.9.0 unreleased. Gate the adapter on a verified release or explicitly supported development build rather than equating published docs with installed availability.
+
+Sources: [control API, events, origins, and permissions](https://contour-terminal.org/control-api/), [OSC protocol](https://contour-terminal.org/vt-extensions/program-status/), [release notes](https://contour-terminal.org/release-notes/).
+
+#### kitty — full snapshots; live delivery needs an explicit choice
+
+- OSC 7501 support is listed in the 0.50.0 changelog. Authorized remote control (`kitten @ --to SOCKET ls`) exposes the OS-window/tab/pane hierarchy and each pane's `program_status` records. Inspect the supported version's schema for optional fields, inherited app values, and lifecycle behavior; do not infer report times or process ownership from pane metadata.
+- `on_program_status_change` watchers receive a complete record list. These callbacks run inside kitty, not on an external subscription socket. A live adapter would require an explicitly installed, opt-in watcher forwarding over local IPC. That is a product exception to the no-Monk-specific-bridge default, not an invisible implementation detail.
+- Without a watcher, poll authoritative snapshots and label the adapter as sampled current status: transitions between polls can be missed. No documented atomic snapshot-plus-stream cursor was established. With a watcher, verify installation coverage for existing and newly created panes, ordering, closure, and reconnect reconciliation.
+- `focus-window --match id:ID` is a candidate for selecting the exact pane/tab and raising its OS window. Verify it from the packaged Monk app on macOS and namespace IDs by runtime instance. Enable only the necessary remote-control permissions with user consent.
+
+Sources: [changelog](https://sw.kovidgoyal.net/kitty/changelog/), [remote control and authorization](https://sw.kovidgoyal.net/kitty/remote-control/), [watchers](https://sw.kovidgoyal.net/kitty/launch/#watching-launched-windows), [snapshot serialization](https://github.com/kovidgoyal/kitty/blob/master/kitty/window.py), [record representation](https://github.com/kovidgoyal/kitty/blob/master/kitty/program_status.py).
+
+#### diri, termio, and iTerm2 — aggregated-status candidates, not full-record adapters yet
+
+- **diri:** `dirijor session list/get/inspect --json` query existing sessions; `events subscribe --all --json` supports filtering and `--since-seq`; `focus TARGET` selects a session's pane. Native OSC parsing is implemented, but full raw-record export and unambiguous OSC provenance were not established in the public CLI contract. Verify normalized-state mappings, replay gaps, restart identity, and whether hook/blocker detail is mixed in. The researched implementation clears OSC records on process exit, including done/error, so do not import cmux's retention assumptions. Verify the supported app's OS requirement separately from Monk's macOS 14 minimum.
+- **termio:** documented `termio tab list --json` / `tab watch --json` provide current status and initial snapshot rows followed by NDJSON changes and heartbeats; `tab focus` documents selecting the tab and bringing the app forward. Watch requires the app and filters to done/needs-you by default: explicitly request all supported relevant states. Listing is project-scoped by default; `list --all` broadens inventory, but does not by itself establish global watch coverage. Website `tab` commands and repository `session` terminology differ; inspect the installed CLI. Full records, rich OSC fields, and externally visible provenance remain unverified. Do not consume transcript paths, on-screen prompts, stall heuristics, or hook-derived results to fill missing OSC data.
+- **iTerm2:** parses and stores per-ID OSC records, but documented external interfaces expose a representative session status: `it2 session get-status`, the session `status` variable, and Python `VariableMonitor`. The representative prioritizes blocked before error/done/working/idle and maps blocked to waiting; it is not Monk's reducer or the full record collection. Other protocols, hooks, triggers, and scripts can write the same status, so this interface alone cannot establish OSC provenance. Child/text/progress changes may not change the monitored variable. Full OSC support needs a richer API; accepting mixed-origin session summaries requires an explicit scope decision. Python-based event delivery would also require an authorized helper. Verify exact session activation and native app raising separately.
+
+Sources: [diri CLI](https://diri.sh/docs/cli/), [diri OSC implementation and lifecycle](https://github.com/cristicretu/diri/pull/737), [termio CLI contract](https://termio.sh/docs/cli), [termio OSC implementation](https://github.com/termio-sh/termio/pull/713), [iTerm2 session status and aggregation](https://iterm2.com/documentation-session-status.html), [iTerm2 variable monitoring](https://iterm2.com/python-api/variables.html), [iTerm2 CLI](https://iterm2.com/documentation-utilities.html).
+
+#### Deferred — no qualifying external OSC status contract established
+
+- **Ghostty:** libghostty-vt can parse OSC 7501, but the researched app stream handler ignores program-status notifications. Library support is not an API into existing Ghostty sessions. Monitor a supported multiplexer inside Ghostty instead; do not claim stock Ghostty as a direct source.
+- **WezTerm:** the researched OSC parser has no 7501 semantic handler. OSC 1337 user variables and Lua `user-var-changed` are a different protocol and would require producer/configuration changes, not a transparent adapter.
+- **Alacritty and Rio:** no qualifying OSC 7501 record snapshot/event API was established in the checked official parser/API documentation. Generic IPC, titles, shell integration, and progress protocols are insufficient.
+- **foot and Windows Terminal:** no qualifying contract was established, and neither is a native macOS target. Revisit only with a deliberate platform expansion.
+
+These are research findings, not permanent claims of upstream non-support. Recheck when releases add capabilities; lack of support does not authorize screen/transcript scraping or agent hooks.
+
+Sources: [Ghostty app handler](https://github.com/ghostty-org/ghostty/blob/main/src/termio/stream_handler.zig), [WezTerm OSC parser](https://github.com/wezterm/wezterm/blob/main/wezterm-escape-parser/src/osc.rs), [Alacritty IPC](https://alacritty.org/cmd-alacritty-msg.html), [Rio sequence support](https://rioterm.com/docs/escape-sequence-support), [foot](https://codeberg.org/dnkl/foot), [Windows Terminal OSC dispatch](https://github.com/microsoft/terminal/blob/main/src/terminal/parser/OutputStateMachineEngine.cpp).
+
 ### Connection and onboarding
 
 Detect each enabled runtime and explain its coverage and navigation capabilities separately. Rex and Herdr should populate existing records before following live changes; if verification fails, show unknown coverage rather than silently degrading to a complete-looking view. Native app navigation remains a separate capability gate.
@@ -261,9 +327,15 @@ After Rex and Herdr, evaluate supported external APIs, state mappings, authentic
 
 Add a pinnable panel, optional recent-project history, and notification coordination. Enable rich OSC text per adapter after its schema and privacy behavior are verified; cmux still requires opt-in upstream exposure. Never reconstruct text from sidebar strings.
 
-### 6. Additional terminal emulators
+### 6. Zellij and tmux — multiplexer source adapters
 
-Add adapters behind the same internal interface, based on each terminal's actual APIs. Declare discovery, status, lifecycle, and focus capabilities explicitly. A PTY wrapper is not part of the current plan; reconsider only if a future terminal cannot expose the required data. No agent-specific compatibility layer in the core product.
+Evaluate `ZellijAdapter` and `TmuxAdapter` as direct OSC sources independent of the outer emulator, including Ghostty. Verify status coverage, lifecycle, and recovery against pinned releases; test exact inner-pane selection separately from outer-window navigation. Decide OSC provenance, any opt-in forwarding bridge, and duplicate-source ownership explicitly using the multiplexer research requirements above.
+
+### 7. Additional terminal emulators and terminal runtimes
+
+Prioritize TUIOS and Contour for direct record APIs, with Contour gated on a verified release or supported development build. Evaluate kitty next if sampled polling or an opt-in watcher bridge is acceptable; consider diri, termio, and iTerm2 only after proving OSC provenance and deciding whether reduced, aggregated status is sufficient. Apply the research promotion gates for coverage, recovery, lifecycle, and separate native navigation before claiming support; none changes the cmux → Rex → Herdr MVP order.
+
+Defer Ghostty, WezTerm, Alacritty, Rio, foot, and Windows Terminal until a qualifying external OSC status contract is established; foot and Windows Terminal also require a deliberate platform expansion.
 
 ## Acceptance tests
 
