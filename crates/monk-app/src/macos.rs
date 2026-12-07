@@ -553,6 +553,11 @@ fn panel_view(s: &Shell, cx: &mut Cx<Shell>) -> El {
         .min_h(0.0)
         .padding(16.0)
         .gap(10.0)
+        // The launcher window is transparent, so the rounded corners reveal
+        // the desktop instead of an opaque rectangular window background.
+        .radius(12.0)
+        .clip_rounded(12.0)
+        .border(1.0, Color::WHITE.alpha(0.12))
         .fill(rune::oklch(0.2, 0.0, 0.0))
         .child(line(format!("Monk — {}", health_label(s.panel.health))).color(ink))
         .child(field)
