@@ -12,6 +12,7 @@ use std::{
 };
 
 use monk_app::{
+    native_activation::{self, Handoff},
     panel::{Panel, health_copy},
     placement::{PANEL_SIZE, place_panel, valid_scale},
     presentation::{health_label, session_details, session_label, summary_counts, tray_tooltip},
@@ -31,6 +32,7 @@ struct Shell {
     edit: TextEdit,
     password: TextEdit,
     worker: Option<Worker>,
+    handoff: Option<Handoff>,
     me: Option<AppHandle<Shell>>,
     tray: TraySlot,
     shortcut: String,
@@ -52,6 +54,7 @@ impl Shell {
             edit,
             password,
             worker: None,
+            handoff: None,
             me: None,
             tray,
             shortcut,
@@ -153,12 +156,24 @@ impl Shell {
         if let Some(worker) = &mut self.worker {
             worker.drain(&mut self.panel);
         }
-        self.panel.message = Some(if self.panel.target(index).is_some() {
-            "Exact-surface focus is not implemented (step 6)".into()
-        } else {
-            "Target is no longer available or cannot be safely activated. Reopen to refresh targets.".into()
-        });
-        // Intentionally no focus RPC, acknowledgement, success indication, or dismissal.
+        let Some(intent) = self.panel.target(index) else {
+            self.panel.message = Some("Session no longer available".into());
+            return;
+        };
+        if !self
+            .worker
+            .as_mut()
+            .is_some_and(|worker| worker.focus(intent))
+        {
+            self.panel.message = Some("Focus unavailable or already pending — retry".into());
+            return;
+        }
+        // Rune's launcher is nonactivating: key focus is not app activation.
+        // Become active on this explicit user action, then yield to the exact
+        // socket peer before allowing focus RPCs. Keep the panel until handoff.
+        native_activation::begin_user_action();
+        self.panel.message = None;
+        // No Monk acknowledgement: stream dismissal record sets reduce normally.
     }
 }
 
@@ -259,6 +274,41 @@ fn poll(s: &mut Shell, _: f64, tx: &mut Tx) -> bool {
     );
     if let Some(worker) = &mut s.worker {
         worker.drain(&mut s.panel);
+    }
+    // Native objects never cross the worker boundary. The readiness handshake
+    // retains the exact application and yields before worker-side focus starts.
+    let (preparation, completion) = s
+        .worker
+        .as_mut()
+        .map(|worker| (worker.take_preparation(), worker.take_focus_completion()))
+        .unwrap_or((None, None));
+    let mut native_error = None;
+    if let Some(preparation) = preparation {
+        match Handoff::prepare(preparation) {
+            Ok(handoff) => s.handoff = Some(handoff),
+            Err(error) => native_error = Some(error),
+        }
+    }
+    if let Some(handoff) = &mut s.handoff
+        && let Err(error) = handoff.poll(s.panel.is_open())
+    {
+        s.handoff = None;
+        native_error = Some(error);
+    }
+    if let Some(success) = completion
+        && let Some(handoff) = s.handoff.take()
+        && success
+    {
+        match handoff.finish(s.panel.is_open()) {
+            Ok(()) => s.dismiss(tx),
+            Err(error) => native_error = Some(error),
+        }
+    }
+    if let Some(error) = native_error {
+        if let Some(worker) = &mut s.worker {
+            worker.focus_failure(error.into());
+        }
+        s.panel.message = Some(error.into());
     }
     let mut changed =
         before.0 != s.panel.view || before.1 != s.panel.health || before.2 != s.panel.message;
@@ -618,7 +668,7 @@ mod tests {
     }
 
     #[test]
-    fn valid_activation_explicitly_stops_before_step_six() {
+    fn activation_without_worker_reports_unavailable() {
         use monk_core::{
             Coverage, Incarnation, Labels, RuntimeKey, Section, SessionView, Summary, TerminalKey,
         };
@@ -651,7 +701,7 @@ mod tests {
         shell.activate(0);
         assert_eq!(
             shell.panel.message.as_deref(),
-            Some("Exact-surface focus is not implemented (step 6)")
+            Some("Focus unavailable or already pending — retry")
         );
         assert!(shell.panel.selected_session().is_some());
         let mut rt = rune::Runtime::new(
@@ -772,7 +822,7 @@ mod tests {
         );
         assert!(
             rt.state.panel.message.as_deref().unwrap()
-                != "Exact-surface focus is not implemented (step 6)"
+                != "Focus unavailable or already pending — retry"
         );
     }
 }

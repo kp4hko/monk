@@ -2,12 +2,13 @@
 
 use monk_cmux::{
     Error,
-    observer::{self, Config, Observation},
+    focus::FocusError,
+    observer::{self, Config, FocusRequest, Observation},
     stream::EVENT_NAMES,
     topology::REQUIRED_METHODS,
     transport::Password,
 };
-use monk_core::{Coverage, Health, RuntimeId, SurfaceId, Terminal};
+use monk_core::{BootId, Coverage, FocusIntent, Health, RuntimeId, SurfaceId, Terminal};
 use serde_json::{Value, json};
 use std::{
     future::Future,
@@ -18,7 +19,7 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
-    sync::mpsc,
+    sync::{mpsc, oneshot},
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -53,6 +54,28 @@ impl Socket {
     }
     async fn accept(&self) -> Peer {
         BufReader::new(bounded(self.listener.accept()).await.unwrap().0)
+    }
+    #[allow(clippy::type_complexity)]
+    fn start_with_focus(
+        &self,
+        auth: bool,
+    ) -> (
+        CancellationToken,
+        mpsc::Receiver<Observation>,
+        mpsc::Sender<FocusRequest>,
+        tokio::task::JoinHandle<Result<(), Error>>,
+    ) {
+        let mut config = Config::new(self.path.clone(), RuntimeId::from("test"));
+        config.transport.deadline = Duration::from_secs(2);
+        let cancel = CancellationToken::new();
+        let token = cancel.clone();
+        let (tx, rx) = mpsc::channel(64);
+        let (focus_tx, mut focus_rx) = mpsc::channel(8);
+        let task = tokio::spawn(async move {
+            let password = auth.then(|| Password::new("synthetic-observer-input".into()));
+            observer::observe_with_focus(config, password.as_ref(), &token, tx, &mut focus_rx).await
+        });
+        (cancel, rx, focus_tx, task)
     }
     fn start(
         &self,
@@ -205,6 +228,240 @@ async fn stop(
     cancel.cancel();
     assert_eq!(bounded(task).await.unwrap(), Err(Error::Cancelled));
     tokio::join!(eof(stream), eof(rpc));
+}
+
+async fn focus_request(
+    tx: &mpsc::Sender<FocusRequest>,
+    intent: FocusIntent,
+) -> oneshot::Receiver<Result<monk_cmux::focus::FocusResult, FocusError>> {
+    let (reply, result) = oneshot::channel();
+    bounded(tx.send(FocusRequest {
+        intent,
+        prepare: None,
+        reply,
+    }))
+    .await
+    .unwrap();
+    result
+}
+
+fn closed(seq: u64) -> Value {
+    let mut event = status(seq, 10, 100, 0, 0);
+    event["name"] = json!("surface.closed");
+    event["payload"] = json!({});
+    event
+}
+
+#[tokio::test]
+async fn focus_rejects_stale_boot_and_closed_intents_without_rpc() {
+    let socket = Socket::new();
+    let (cancel, mut rx, focus, task) = socket.start_with_focus(false);
+    let mut stream = subscribe(&socket, false, None, 0, 0).await;
+    let mut rpc = socket.accept().await;
+    authenticate(&mut rpc, false).await;
+    let req = request(&mut rpc, "window.list").await;
+    inventory(&mut rpc, req).await;
+    let baseline = until(&mut rx, |o| terminal(o, 10).is_some()).await;
+    let intent = FocusIntent {
+        terminal: terminal(&baseline, 10).unwrap().key.clone(),
+    };
+    let mut stale = intent.clone();
+    stale.terminal.runtime.boot = BootId(id(99).to_string());
+    assert_eq!(
+        bounded(focus_request(&focus, stale).await).await.unwrap(),
+        Err(FocusError::Unavailable)
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), rpc.fill_buf())
+            .await
+            .is_err(),
+        "stale boot sent an RPC"
+    );
+
+    send(&mut stream, closed(1)).await;
+    let req = request(&mut rpc, "window.list").await;
+    // Authoritative empty inventory removes the terminal from the current core.
+    reply(&mut rpc, req, json!({"windows":[]})).await;
+    until(&mut rx, |o| {
+        o.committed_cursor == Some(1) && terminal(o, 10).is_none()
+    })
+    .await;
+    assert_eq!(
+        bounded(focus_request(&focus, intent).await).await.unwrap(),
+        Err(FocusError::Unavailable)
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), rpc.fill_buf())
+            .await
+            .is_err(),
+        "closed intent sent an RPC"
+    );
+    stop(cancel, task, &mut stream, &mut rpc).await;
+}
+
+#[tokio::test]
+async fn native_preparation_must_allow_focus_and_cancellation_preserves_observation() {
+    let socket = Socket::new();
+    let (cancel, mut rx, focus, task) = socket.start_with_focus(false);
+    let mut stream = subscribe(&socket, false, None, 0, 0).await;
+    let mut rpc = socket.accept().await;
+    authenticate(&mut rpc, false).await;
+    let req = request(&mut rpc, "window.list").await;
+    inventory(&mut rpc, req).await;
+    let baseline = until(&mut rx, |o| terminal(o, 10).is_some()).await;
+    let intent = FocusIntent {
+        terminal: terminal(&baseline, 10).unwrap().key.clone(),
+    };
+    let (prepare, preparation) = oneshot::channel();
+    let (reply, result) = oneshot::channel();
+    focus
+        .send(FocusRequest {
+            intent,
+            prepare: Some(prepare),
+            reply,
+        })
+        .await
+        .unwrap();
+    #[cfg(target_os = "macos")]
+    {
+        let preparation = bounded(preparation).await.unwrap();
+        assert_eq!(preparation.peer_pid, std::process::id() as i32);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), rpc.fill_buf())
+                .await
+                .is_err(),
+            "focus RPC issued before main-thread yield readiness"
+        );
+        preparation.ready.send(false).unwrap();
+        assert_eq!(
+            bounded(result).await.unwrap(),
+            Err(FocusError::Adapter(Error::RequestFailed))
+        );
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // Unsupported hosts must not invent a peer PID or silently run focus.
+        assert!(bounded(preparation).await.is_err());
+        assert_eq!(
+            bounded(result).await.unwrap(),
+            Err(FocusError::Adapter(Error::InvalidConfiguration))
+        );
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), rpc.fill_buf())
+            .await
+            .is_err()
+    );
+    send(&mut stream, status(1, 10, 100, 1, 0)).await;
+    let after = until(&mut rx, |o| o.committed_cursor == Some(1)).await;
+    assert_eq!(after.health, Health::Connected);
+    assert_eq!(terminal(&after, 10).unwrap().records.len(), 1);
+    stop(cancel, task, &mut stream, &mut rpc).await;
+}
+
+#[tokio::test]
+async fn focus_uses_authenticated_existing_socket_and_dismissal_is_not_acknowledgement() {
+    let socket = Socket::new();
+    let (cancel, mut rx, focus, task) = socket.start_with_focus(true);
+    let mut stream = subscribe(&socket, true, None, 0, 0).await;
+    let mut rpc = socket.accept().await;
+    authenticate(&mut rpc, true).await;
+    let req = request(&mut rpc, "window.list").await;
+    inventory(&mut rpc, req).await;
+    until(&mut rx, |o| terminal(o, 10).is_some()).await;
+    let mut done = status(1, 10, 100, 1, 0);
+    done["payload"]["records"][0]["state"] = json!("done");
+    send(&mut stream, done.clone()).await;
+    let before = until(&mut rx, |o| o.committed_cursor == Some(1)).await;
+    let target = terminal(&before, 10).unwrap();
+    let attention = target.records.values().next().unwrap().attention;
+    assert!(attention.unacknowledged());
+    let intent = FocusIntent {
+        terminal: target.key.clone(),
+    };
+    let result = focus_request(&focus, intent.clone()).await;
+    // No new connection or login: focus inventory must use this authenticated peer.
+    let req = request(&mut rpc, "window.list").await;
+    inventory(&mut rpc, req).await;
+    let req = request(&mut rpc, "surface.focus").await;
+    assert_eq!(
+        req["params"],
+        json!({"window_id":id(3),"workspace_id":id(4),"surface_id":id(10)})
+    );
+    reply(
+        &mut rpc,
+        req,
+        json!({"window_id":id(3),"workspace_id":id(4),"surface_id":id(10)}),
+    )
+    .await;
+    let raise = request(&mut rpc, "window.focus").await;
+    assert_eq!(raise["params"], json!({"window_id":id(3)}));
+    reply(
+        &mut rpc,
+        raise,
+        json!({"window_id":id(3),"window_ref":"window:1"}),
+    )
+    .await;
+    let accepted = bounded(result).await.unwrap().unwrap();
+    assert_eq!(accepted.key, intent.terminal);
+    assert_eq!(accepted.window_id, Some(id(3)));
+    assert_eq!(accepted.workspace_id, id(4));
+    assert_eq!(accepted.surface_id, id(10));
+
+    // An unchanged report after RPC acceptance proves focus did not acknowledge.
+    done["seq"] = json!(2);
+    done["payload"]["snapshot_id"] = json!(id(101));
+    send(&mut stream, done).await;
+    let after = until(&mut rx, |o| o.committed_cursor == Some(2)).await;
+    assert_eq!(
+        terminal(&after, 10)
+            .unwrap()
+            .records
+            .values()
+            .next()
+            .unwrap()
+            .attention,
+        attention
+    );
+    let mut dismissed = status(3, 10, 102, 0, 0);
+    dismissed["payload"]["event"] = json!("dismissed");
+    send(&mut stream, dismissed).await;
+    let after = until(&mut rx, |o| o.committed_cursor == Some(3)).await;
+    assert_eq!(terminal(&after, 10).unwrap().coverage, Coverage::Current);
+    assert!(terminal(&after, 10).unwrap().records.is_empty());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), socket.listener.accept())
+            .await
+            .is_err(),
+        "focus opened another connection"
+    );
+    stop(cancel, task, &mut stream, &mut rpc).await;
+}
+
+#[tokio::test]
+async fn closure_while_focus_inventory_awaits_cancels_without_focus_rpc() {
+    let socket = Socket::new();
+    let (cancel, mut rx, focus, task) = socket.start_with_focus(false);
+    let mut stream = subscribe(&socket, false, None, 0, 0).await;
+    let mut rpc = socket.accept().await;
+    authenticate(&mut rpc, false).await;
+    let req = request(&mut rpc, "window.list").await;
+    inventory(&mut rpc, req).await;
+    let baseline = until(&mut rx, |o| terminal(o, 10).is_some()).await;
+    let intent = FocusIntent {
+        terminal: terminal(&baseline, 10).unwrap().key.clone(),
+    };
+    let result = focus_request(&focus, intent).await;
+    let _held = request(&mut rpc, "window.list").await;
+    send(&mut stream, closed(1)).await;
+    // Publication is a barrier: the close frame was consumed while inventory waits.
+    bounded(rx.recv()).await.unwrap();
+    assert_eq!(bounded(result).await.unwrap(), Err(FocusError::Unavailable));
+    // Dropping the held request closes its socket: no stale inventory response
+    // can trigger surface.focus, and normal observation reconnects conservatively.
+    eof(&mut rpc).await;
+    cancel.cancel();
+    assert_eq!(bounded(task).await.unwrap(), Err(Error::Cancelled));
 }
 
 #[tokio::test]

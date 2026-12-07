@@ -138,7 +138,18 @@ yet been validated on macOS; earlier empty-shell passes do not certify them.
 A newly investigated pinned-server backpressure limitation can interrupt bulk replay;
 Monk conservatively invalidates coverage after three incomplete replay disconnects with
 no committed-prefix progress rather than looping forever or claiming continuity. See
-[stream backpressure](cmux-stream-backpressure.md). Delivery-wide native acceptance is
+[stream backpressure](cmux-stream-backpressure.md). Step 6 exact logical surface-UUID focus is now implemented through the observer's
+current registry and authenticated request connection, with fresh all-window routes,
+one bounded same-surface retry, closure cancellation and no acknowledgement.
+See [focus contract](cmux-focus.md) and [native checklist](macos-validation.md).
+Step 6 is complete for the user-tested limited preview: the cooperative native
+handoff passes the user's packaged-app workspace/window activation and input
+checklist, ordinary moves/closures, status dismissal and session/process
+non-interference checks. This is user-observed behavior, not inferred from RPC
+acceptance or headless tests. Current environment/revision logs remain unattached;
+narrow in-flight races are automated-only. Silent same-UUID respawn remains
+unsupported under the existing explicit limitation gate.
+Delivery-wide native acceptance is
 not complete: an executed native overload probe returned EOF rather than explicit server
 slow-consumer signaling. That signaling gate remains unverified, not silently counted as a
 pass; deterministic end-to-end handling passes. The fixture tools remain compatibility

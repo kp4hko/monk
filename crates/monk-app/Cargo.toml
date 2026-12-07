@@ -18,3 +18,5 @@ nix = { version = "0.31", features = ["user"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 rune.workspace = true
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "libc", "NSApplication", "NSResponder", "NSRunningApplication"] }

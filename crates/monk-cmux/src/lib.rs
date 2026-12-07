@@ -5,6 +5,8 @@
 #[cfg(unix)]
 pub mod discovery;
 #[cfg(unix)]
+pub mod focus;
+#[cfg(unix)]
 pub mod observer;
 #[cfg(unix)]
 pub mod reconcile;

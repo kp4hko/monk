@@ -13,7 +13,10 @@ use std::{
     path::PathBuf,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Debug)]
@@ -49,6 +52,20 @@ pub struct Observation {
     pub committed_cursor: Option<u64>,
 }
 
+/// Bounded caller-owned focus queue. Results mean RPC acceptance only.
+pub struct FocusPreparation {
+    /// Kernel peer PID of the exact request socket, never a server-provided PID.
+    pub peer_pid: i32,
+    pub ready: oneshot::Sender<bool>,
+}
+
+pub struct FocusRequest {
+    pub intent: monk_core::FocusIntent,
+    /// Optional main-thread cooperative activation handshake before any focus RPC.
+    pub prepare: Option<oneshot::Sender<FocusPreparation>>,
+    pub reply: oneshot::Sender<Result<crate::focus::FocusResult, crate::focus::FocusError>>,
+}
+
 /// In-memory cursor, core and password only. Transient transport/sync loss retries
 /// with capped exponential jitter; access/schema failures return for user action.
 /// Dropping this future closes both sockets, including the dedicated reader task.
@@ -58,11 +75,23 @@ pub async fn observe(
     cancel: &CancellationToken,
     output: mpsc::Sender<Observation>,
 ) -> Result<(), Error> {
+    let (_tx, mut rx) = mpsc::channel(1);
+    observe_with_focus(config, password, cancel, output, &mut rx).await
+}
+
+/// Uses the observer's current registry and authenticated request connection.
+pub async fn observe_with_focus(
+    config: Config,
+    password: Option<&Password>,
+    cancel: &CancellationToken,
+    output: mpsc::Sender<Observation>,
+    focus: &mut mpsc::Receiver<FocusRequest>,
+) -> Result<(), Error> {
     if config.event_buffer == 0 || config.event_buffer > 1024 {
         return Err(Error::InvalidConfiguration);
     }
     let mut state = Reconciler::new(config.runtime.clone(), config.limits);
-    observe_state(&config, password, cancel, output, &mut state).await
+    observe_state(&config, password, cancel, output, &mut state, focus).await
 }
 
 async fn observe_state(
@@ -71,6 +100,7 @@ async fn observe_state(
     cancel: &CancellationToken,
     output: mpsc::Sender<Observation>,
     state: &mut Reconciler,
+    focus: &mut mpsc::Receiver<FocusRequest>,
 ) -> Result<(), Error> {
     let start = Instant::now();
     let mut replay_stalls = ReplayStalls::default();
@@ -89,9 +119,13 @@ async fn observe_state(
             cancel,
         )
         .await?;
+        // Never carry an activation across a disconnected observation session.
+        while let Ok(command) = focus.try_recv() {
+            let _ = command.reply.send(Err(Error::Disconnected.into()));
+        }
         let connected_at = Instant::now();
         let before = state.committed_cursor();
-        let error = session(config, password, cancel, &output, state, start)
+        let error = session(config, password, cancel, &output, state, start, focus)
             .await
             .unwrap_err();
         let error = replay_stalls.classify(
@@ -186,6 +220,7 @@ async fn session(
     output: &mpsc::Sender<Observation>,
     state: &mut Reconciler,
     start: Instant,
+    focus: &mut mpsc::Receiver<FocusRequest>,
 ) -> Result<(), Error> {
     // Subscribe before making any inventory query. Reader owns its read future:
     // selecting topology/timers never cancels a partially consumed stream line.
@@ -268,6 +303,83 @@ async fn session(
                 publish(state, Health::Connected, output, config.transport.deadline, cancel).await?;
             },
             _ = tick.tick() => state.expire(start.elapsed())?,
+            Some(command) = focus.recv() => {
+                let result = execute_focus(command.intent, command.prepare, &mut request, state, &mut rx,
+                    &mut reader, start, output, config.transport.deadline, cancel).await;
+                let failure = match &result {
+                    Err(crate::focus::FocusError::Adapter(error))
+                        if !matches!(error, Error::RequestFailed | Error::RateLimited { .. } | Error::InvalidConfiguration) => Some(*error),
+                    _ => None,
+                };
+                let _ = command.reply.send(result);
+                if let Some(error) = failure { return Err(error); }
+                if !request.is_open() { return Err(Error::Disconnected); }
+            },
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_focus(
+    intent: monk_core::FocusIntent,
+    prepare: Option<oneshot::Sender<FocusPreparation>>,
+    request: &mut RequestConnection,
+    state: &mut Reconciler,
+    rx: &mut mpsc::Receiver<Frame>,
+    reader: &mut Reader,
+    start: Instant,
+    output: &mpsc::Sender<Observation>,
+    deadline: Duration,
+    cancel: &CancellationToken,
+) -> Result<crate::focus::FocusResult, crate::focus::FocusError> {
+    use crate::focus::FocusError;
+    while let Ok(frame) = rx.try_recv() {
+        handle(state, frame, start.elapsed())?;
+        publish(state, Health::Connected, output, deadline, cancel).await?;
+    }
+    state
+        .core()
+        .resolve_focus(&intent)
+        .map_err(|_| FocusError::Unavailable)?;
+    let action = async {
+        if let Some(prepare) = prepare {
+            let peer_pid = request.peer_process_id()?;
+            let (ready, wait) = oneshot::channel();
+            prepare
+                .send(FocusPreparation { peer_pid, ready })
+                .map_err(|_| Error::RequestFailed)?;
+            if !wait.await.map_err(|_| Error::RequestFailed)? {
+                return Err(Error::RequestFailed.into());
+            }
+        }
+        let selected = crate::focus::focus(request, &intent.terminal, cancel).await?;
+        crate::focus::raise_window(request, &selected, cancel).await?;
+        Ok(selected)
+    };
+    tokio::pin!(action);
+    let timeout = tokio::time::sleep(Duration::from_secs(15));
+    tokio::pin!(timeout);
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(Error::Cancelled.into()),
+            result = &mut reader.0 => return Err(reader_error(result).into()),
+            frame = rx.recv() => {
+                let frame = frame.ok_or(Error::Disconnected)?;
+                // Closure is definitive even though normal topology reduction
+                // waits for inventory. Never let a held older query resurrect it.
+                let closed = matches!(&frame, Frame::Event(e)
+                    if e.name == "surface.closed"
+                    && e.surface_id.is_some_and(|id| id.to_string() == intent.terminal.surface.0));
+                handle(state, frame, start.elapsed())?;
+                publish(state, Health::Connected, output, deadline, cancel).await?;
+                if closed { return Err(FocusError::Unavailable); }
+                state.core().resolve_focus(&intent).map_err(|_| FocusError::Unavailable)?;
+            },
+            _ = tick.tick() => state.expire(start.elapsed())?,
+            _ = &mut timeout => return Err(Error::Timeout.into()),
+            result = &mut action => return result,
         }
     }
 }
@@ -436,7 +548,14 @@ mod tests {
         });
         let result = tokio::time::timeout(
             Duration::from_secs(if wait_for_fresh { 600 } else { 12 }),
-            observe_state(&config, None, &cancel, tx.clone(), &mut state),
+            observe_state(
+                &config,
+                None,
+                &cancel,
+                tx.clone(),
+                &mut state,
+                &mut mpsc::channel(1).1,
+            ),
         )
         .await;
         drop(tx);

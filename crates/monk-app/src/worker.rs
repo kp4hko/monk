@@ -1,6 +1,7 @@
 //! Bounded ordered observations, reduced by monk-cmux before UI rendering.
 //! No native objects cross the worker boundary. Credentials never leave memory.
 use crate::panel::{Panel, health_copy};
+use monk_cmux::focus::{FocusError, FocusResult};
 use monk_cmux::{
     discovery::SocketConfig,
     observer::{self, Observation},
@@ -9,7 +10,7 @@ use monk_cmux::{
 use monk_core::{Core, Health, RuntimeId};
 use serde::Deserialize;
 use std::{io::Read, path::PathBuf, thread::JoinHandle};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Deserialize)]
@@ -72,6 +73,11 @@ enum Command {
 pub struct Worker {
     output: mpsc::Receiver<Observation>,
     commands: mpsc::Sender<Command>,
+    focus: mpsc::Sender<observer::FocusRequest>,
+    pending_focus: Option<oneshot::Receiver<Result<FocusResult, FocusError>>>,
+    preparation: Option<oneshot::Receiver<observer::FocusPreparation>>,
+    completed_focus: Option<bool>,
+    focus_message: Option<String>,
     cancel: CancellationToken,
     thread: Option<JoinHandle<()>>,
 }
@@ -79,6 +85,7 @@ impl Worker {
     pub fn start(config: Config) -> Self {
         let (output, receiver) = mpsc::channel(32);
         let (commands, input) = mpsc::channel(4);
+        let (focus, focus_input) = mpsc::channel(1);
         let cancel = CancellationToken::new();
         let stop = cancel.clone();
         let thread = std::thread::spawn(move || {
@@ -86,11 +93,16 @@ impl Worker {
                 .enable_all()
                 .build()
                 .expect("Monk worker runtime");
-            runtime.block_on(run(config, output, input, stop));
+            runtime.block_on(run(config, output, input, focus_input, stop));
         });
         Self {
             output: receiver,
             commands,
+            focus,
+            pending_focus: None,
+            preparation: None,
+            completed_focus: None,
+            focus_message: None,
             cancel,
             thread: Some(thread),
         }
@@ -103,6 +115,55 @@ impl Worker {
         self.commands
             .try_send(Command::Password(Password::new(value)))
             .is_ok()
+    }
+    /// Only one identity-bearing focus can be in flight; never enqueue row indices.
+    pub fn focus(&mut self, intent: monk_core::FocusIntent) -> bool {
+        if self.pending_focus.is_some() {
+            return false;
+        }
+        let (reply, result) = oneshot::channel();
+        let prepare = if cfg!(target_os = "macos") {
+            let (send, receive) = oneshot::channel();
+            self.preparation = Some(receive);
+            Some(send)
+        } else {
+            None
+        };
+        if self
+            .focus
+            .try_send(observer::FocusRequest {
+                intent,
+                prepare,
+                reply,
+            })
+            .is_err()
+        {
+            return false;
+        }
+        self.focus_message = None;
+        self.completed_focus = None;
+        self.pending_focus = Some(result);
+        true
+    }
+    pub fn take_preparation(&mut self) -> Option<observer::FocusPreparation> {
+        let receive = self.preparation.as_mut()?;
+        match receive.try_recv() {
+            Ok(value) => {
+                self.preparation = None;
+                Some(value)
+            }
+            Err(oneshot::error::TryRecvError::Closed) => {
+                self.preparation = None;
+                None
+            }
+            Err(oneshot::error::TryRecvError::Empty) => None,
+        }
+    }
+    pub fn take_focus_completion(&mut self) -> Option<bool> {
+        self.completed_focus.take()
+    }
+    pub fn focus_failure(&mut self, message: String) {
+        self.focus_message = Some(message);
     }
     pub fn drain(&mut self, panel: &mut Panel) {
         for _ in 0..64 {
@@ -126,6 +187,38 @@ impl Worker {
                 _ => health_copy(e.health()).into(),
             });
         }
+        if let Some(result) = &mut self.pending_focus {
+            let message = match result.try_recv() {
+                Ok(Ok(_)) => {
+                    self.completed_focus = Some(true);
+                    Some(None)
+                } // Not native validation.
+                Ok(Err(FocusError::Unavailable)) => {
+                    Some(Some("Session no longer available".into()))
+                }
+                Ok(Err(FocusError::Adapter(e))) => {
+                    Some(Some(format!("Focus failed — {}", health_copy(e.health()))))
+                }
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    Some(Some("Focus cancelled — connection changed; retry".into()))
+                }
+                Err(oneshot::error::TryRecvError::Empty) => None,
+            };
+            if let Some(message) = message {
+                self.pending_focus = None;
+                if self.completed_focus.is_none() {
+                    self.completed_focus = Some(false);
+                }
+                // Preserve a more specific main-thread handoff failure when
+                // dropping readiness subsequently yields a generic RPC rejection.
+                if self.focus_message.is_none() || message.is_none() {
+                    self.focus_message = message;
+                }
+            }
+        }
+        if let Some(message) = &self.focus_message {
+            panel.message = Some(message.clone());
+        }
     }
 }
 impl Drop for Worker {
@@ -141,6 +234,7 @@ async fn run(
     config: Config,
     output: mpsc::Sender<Observation>,
     mut commands: mpsc::Receiver<Command>,
+    mut focus: mpsc::Receiver<observer::FocusRequest>,
     cancel: CancellationToken,
 ) {
     let mut password = None;
@@ -158,11 +252,12 @@ async fn run(
         let result = match discovery {
             Ok(path) => {
                 let outcome = {
-                    let worker = observer::observe(
+                    let worker = observer::observe_with_focus(
                         observer::Config::new(path, RuntimeId::from("cmux")),
                         password.as_ref(),
                         &cancel,
                         output.clone(),
+                        &mut focus,
                     );
                     tokio::pin!(worker);
                     tokio::select! {
@@ -194,6 +289,9 @@ async fn run(
         }
         tokio::select! {
             _ = cancel.cancelled() => return,
+            Some(request) = focus.recv() => {
+                let _ = request.reply.send(Err(FocusError::Adapter(monk_cmux::Error::Disconnected)));
+            },
             command = commands.recv() => match command {
                 Some(Command::Password(p)) => password = Some(p),
                 Some(Command::Retry) => {}, None => return,
@@ -278,6 +376,11 @@ mod tests {
         let mut worker = Worker {
             output: rx,
             commands,
+            focus: mpsc::channel(1).0,
+            pending_focus: None,
+            preparation: None,
+            completed_focus: None,
+            focus_message: None,
             cancel: CancellationToken::new(),
             thread: None,
         };
@@ -320,6 +423,51 @@ mod tests {
         assert_eq!(panel.view.sessions.len(), 1);
         assert_eq!(panel.view.stale, 1);
         assert_eq!(panel.view.confirmed_empty, 0);
+    }
+
+    #[test]
+    fn focus_is_identity_bearing_single_flight_and_failure_survives_observations() {
+        let (_, output) = mpsc::channel(1);
+        let (commands, _) = mpsc::channel(1);
+        let (focus, mut input) = mpsc::channel(1);
+        let mut worker = Worker {
+            output,
+            commands,
+            focus,
+            pending_focus: None,
+            preparation: None,
+            completed_focus: None,
+            focus_message: None,
+            cancel: CancellationToken::new(),
+            thread: None,
+        };
+        let intent = monk_core::FocusIntent {
+            terminal: monk_core::TerminalKey {
+                runtime: monk_core::RuntimeKey {
+                    runtime: "cmux".into(),
+                    boot: "boot".into(),
+                },
+                surface: "exact-selected-uuid".into(),
+                incarnation: monk_core::Incarnation::Unverified,
+            },
+        };
+        assert!(worker.focus(intent.clone()));
+        assert!(!worker.focus(intent.clone()));
+        let request = input.try_recv().unwrap();
+        assert_eq!(request.intent, intent);
+        request.reply.send(Err(FocusError::Unavailable)).unwrap();
+        let mut panel = Panel::default();
+        worker.drain(&mut panel);
+        assert_eq!(
+            panel.message.as_deref(),
+            Some("Session no longer available")
+        );
+        worker.drain(&mut panel);
+        assert_eq!(
+            panel.message.as_deref(),
+            Some("Session no longer available")
+        );
+        assert!(worker.focus(intent));
     }
 
     #[test]

@@ -12,10 +12,14 @@ user-reported scope and remaining cases. A prior Linux Rune API-check attempt
 was killed compiling upstream Rune; it is not evidence against the later native
 report. Environment details and native command logs are still outstanding.
 
-Exact-surface execution belongs to step 6: click, Return and numbered actions
-currently revalidate the frozen identity and explicitly say focus is not yet
-implemented. They do not call cmux, acknowledge records, claim focus success, or
-hide the panel. Native input handoff cannot pass until step 6 is implemented.
+Step 6 now dispatches click, Return and numbered actions using the frozen
+identity, resolved again against the observer registry and fresh all-window
+inventory. After two failed user foreground tests, the panel now remains visible
+until native cooperative activation is submitted (or cmux's own activation dismisses
+it), rather than hiding before dispatch. Completion never reopens the panel.
+Failures are retained for the next explicit opening. No acknowledgement is sent.
+See [exact-surface focus](cmux-focus.md). Native input handoff remains unvalidated;
+previous step-5 passes exercised the former not-implemented gate, not this code.
 
 ## Behavior
 

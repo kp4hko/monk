@@ -20,8 +20,95 @@ Headless panel/worker/placement tests pass. Following the macOS-only Clippy fixe
 the user reports native build/automated tests and packaged-app launch pass. This
 supersedes the earlier Linux Rune compilation limitation for the reported native
 checks; exact commands/logs and current environment details have not been attached.
-Exact-surface execution/input handoff remains step 6 and is explicitly gated in
-the panel. Do not mark focus acceptance as passed.
+Step 6 exact-surface dispatch is now implemented, but native execution/input
+handoff on this changed build is UNRUN. Do not mark focus acceptance as passed.
+See [focus implementation and contract](cmux-focus.md).
+
+### Step 6 — complete for the user-tested limited preview
+
+Step 6's exact logical-surface focus gate is complete for the packaged build/setup
+exercised by the user: native workspace/window activation and keyboard handoff,
+ordinary moves/closures, blocked-versus-done focus behavior, and session/process
+non-interference pass by user report. The initial foreground failure and failed
+RPC-only retry remain documented below; the cooperative native handoff resolved
+the reported activation checklist. This is not a universal compatibility claim.
+Exact current environment/revision logs remain unattached. Narrow in-flight races
+are covered automatically, not claimed as native passes. Silent same-UUID respawn
+is still unsupported under step 0's explicit limitation gate. Delivery-wide and
+step-7 acceptance remain separate.
+
+### Step 6 — validation checklist
+
+Headless fake-server tests cover exact UUID routing (including a second window),
+nullable reply window ID, route refresh/retry, absent/nonterminal targets, stale
+boot/closed registry intents, closure during inventory, reply mismatches, bounded
+retry policy, existing Password-authenticated connection reuse and normal
+focus-dismissal reduction without acknowledgement. These are not native passes.
+
+On macOS rebuild/package with `scripts/package-macos.sh`, launch Monk independently
+of cmux (Finder/open, not as a cmux descendant), and record actual window selection
+and keyboard input destination, not only RPC acceptance. Use disposable terminals;
+no shell commands are injected by Monk.
+
+| Required focus check | Changed-build result |
+| --- | --- |
+| Return, digit and click select exact UUID; identical labels; two surfaces in one pane | UNRUN |
+| Inactive workspace; another window; minimized target window restored/raised | PASS, user reports workspace/window activation checklist fully works after cooperative handoff |
+| Spaces and fullscreen foreground/input handoff, no Monk reopening | User reports workspace/window checklist fully works; no separate per-case logs attached |
+| Move selected target while request is pending; only same surviving UUID retried | UNRUN natively |
+| Close target; “Session no longer available”; never another surface | Ordinary closure check PASS, user-reported; pending-request race remains UNRUN natively |
+| Permission/blocked status is not acknowledged by Monk focus; cmux dismissal events reduce normally | PASS, user-reported: blocked remains, separate done child disappears on focus (inspected in details) |
+| Silent same-UUID respawn isolation | UNSUPPORTED by pinned cmux; remains gated, not a pass |
+
+### User-reported step-6 results — initial surface.focus-only implementation
+
+The user reports the changed build/package and independent launch succeeded.
+Return, digits and clicks select the intended surface; harmless typed markers
+confirm input delivery when cmux is active. Workspace/window testing confirmed:
+
+| Scenario | User-reported result |
+| --- | --- |
+| cmux window already focused | PASS: selected pane changes correctly |
+| cmux window minimized | PASS: restores and selects intended pane |
+| Another window focused, or nonminimized cmux window not visible | FAIL: target pane changes in background, cmux remains unfocused/not visible |
+
+**The foreground activation gate fails on that build.** Exact selection is not a
+complete native focus pass. Specific Spaces/fullscreen, identical-label/tab cases,
+environment details and logs were not supplied; do not infer them from this report.
+
+Follow-up implementation adds explicit `window.focus` for the owning UUID returned
+by successful `surface.focus`, on the same connection. Pinned source already attempts
+activation during surface focus, so this is a targeted retry, not a proven cure.
+The user rebuilt/launched that follow-up and repeated the obscured-window case:
+**FAIL, unchanged behavior**. Explicit `window.focus` did not repair foregrounding.
+
+The next implementation uses native macOS 14+ cooperative activation. Rune's launcher
+is explicitly nonactivating: keyboard focus does not make Monk the active app. On
+selection, Monk requests its own activation, retains the authenticated request
+socket's exact `NSRunningApplication` peer on the main thread, and yields activation
+before allowing the RPCs. The panel is no longer explicitly hidden before this
+handoff. After exact surface/window acceptance, Monk submits a cooperative activation
+request for that retained app, then hides. It never searches by app/bundle name,
+launches another instance, requests Accessibility/Automation permission or uses
+AppleScript. Dismissal/foreground changes cancel an unfinished handoff rather than
+stealing focus back. Native API rejection is visible.
+
+The user now reports **the workspace/window activation checklist fully works**
+on the cooperative-handoff build, plus successful moved-target and ordinary
+closed-target checks. This supersedes the earlier foreground failure for that
+reported checklist. This is user-observed native behavior, not an inference from
+RPC acceptance; exact per-case logs/environment details have not been attached.
+The ordinary move/close passes do not certify a move/close during a pending RPC.
+The user subsequently confirmed the blocked/permission case behaves as expected:
+it remains blocked/Needs You after focus. They inspected child-record details and
+confirmed the separate done record is dismissed on focus as expected. After quitting
+and restarting Monk, all terminals are discovered but their statuses remain unknown
+until a new event arrives; this is the expected in-memory-only baseline behavior.
+The user also confirmed cmux's terminals and the running fixture continue unaffected
+while Monk is quit: session/process non-interference PASS, user-reported. The cmux
+blocked indicator while Monk is stopped was not separately confirmed.
+Escape/dismissal during a pending handoff and idle no-activation behavior also
+remain unconfirmed.
 
 ### User-reported step-5 native results
 
