@@ -62,6 +62,9 @@ impl Panel {
     pub fn close(&mut self) {
         self.open = false;
     }
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
     pub fn search(&mut self, query: String) {
         if self.query != query {
             self.query = query;
@@ -149,6 +152,18 @@ pub fn health_copy(health: Health) -> &'static str {
 mod tests {
     use super::*;
     use monk_core::*;
+    #[test]
+    fn visibility_tracks_open_and_dismiss_cycles() {
+        let mut panel = Panel::default();
+        assert!(!panel.is_open());
+        panel.open();
+        assert!(panel.is_open());
+        panel.close();
+        assert!(!panel.is_open());
+        panel.open();
+        assert!(panel.is_open());
+    }
+
     fn core() -> (Core, RuntimeKey) {
         let mut c = Core::default();
         let r = RuntimeKey {

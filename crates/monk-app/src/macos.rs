@@ -14,12 +14,13 @@ use std::{
 use monk_app::{
     panel::{Panel, health_copy},
     placement::{PANEL_SIZE, place_panel, valid_scale},
+    presentation::{health_label, session_details, session_label, summary_counts, tray_tooltip},
     worker::{Config, Worker},
 };
-use monk_core::{Health, SessionView};
+use monk_core::{Health, Section};
 use rune::{
     App, AppHandle, AppSpec, Color, Cx, Display, DisplayTarget, El, Key, KeyEvent,
-    OverlayPlacement, RunOptions, ScrollSpec, TextEdit, Tray, TrayEvent, TrayIcon, TrayItem,
+    OverlayPlacement, RunOptions, ScrollSpec, Span, TextEdit, Tray, TrayEvent, TrayIcon, TrayItem,
     TraySpec, Tx, WindowOptions, WindowSpec, col, row, text, text_input,
 };
 
@@ -34,8 +35,10 @@ struct Shell {
     tray: TraySlot,
     shortcut: String,
     shortcut_error: Option<String>,
-    placement_notice: String,
     tray_copy: String,
+    // Logical height budget for the display sampled on reveal, not the current
+    // (possibly content-fitted) viewport: using that would prevent growing again.
+    max_panel_height: f32,
 }
 
 impl Shell {
@@ -53,8 +56,8 @@ impl Shell {
             tray,
             shortcut,
             shortcut_error: None,
-            placement_notice: String::new(),
             tray_copy: String::new(),
+            max_panel_height: PANEL_SIZE.1,
         }
     }
 
@@ -70,6 +73,14 @@ impl Shell {
         }
         if let Some(tray) = self.tray.lock().unwrap().as_ref() {
             tray.set_highlighted(false);
+        }
+    }
+
+    fn toggle(&mut self, tx: &mut Tx) {
+        if self.panel.is_open() {
+            self.dismiss(tx);
+        } else {
+            self.reveal();
         }
     }
 
@@ -94,6 +105,7 @@ impl Shell {
                 anchored.map(|r| r.map(f64::from)),
                 scale,
             );
+            self.max_panel_height = (placed[3] / scale) as f32;
             // Tray::rect and work_area are TOP-DOWN PHYSICAL pixels. Do not flip
             // Y again or scale global origins. Rect placement takes DISPLAY-LOCAL
             // POINTS and an explicit display identity (avoids mixed-DPI ambiguity
@@ -111,15 +123,9 @@ impl Shell {
                     height: (placed[3] / scale) as f32,
                 },
             );
-            self.placement_notice = if anchored.is_some() {
-                "Positioned below the menu-bar item".into()
-            } else {
-                "Placement fallback: primary display (not keyboard-active display)".into()
-            };
             me.open();
         } else {
-            self.placement_notice =
-                "No display geometry available; native default placement".into();
+            self.max_panel_height = PANEL_SIZE.1;
             if let Some(me) = &self.me {
                 me.open();
             }
@@ -174,11 +180,14 @@ pub fn run() -> Result<(), String> {
                 panel_view,
             )
         };
-        let app = App::new(spec).windowless().keep_running();
+        let app = App::new(spec)
+            .windowless()
+            .keep_running()
+            .fit_content_height();
         let handle = app.handle();
         let callbacks = handle.clone();
-        let tray_spec = TraySpec::new("dev.monk.app", "Monk", tray_icon())
-            .tooltip("Monk — connecting")
+        let tray_spec = TraySpec::new("dev.monk.app", "Monk", tray_icon([0; 3]))
+            .tooltip(tray_tooltip(Health::Connecting))
             .menu(vec![
                 TrayItem::action("open", "Open Monk"),
                 TrayItem::action("retry", "Retry connection"),
@@ -187,7 +196,7 @@ pub fn run() -> Result<(), String> {
             ]);
         // Rune requires Send+Sync callbacks; only enqueue short main-thread updates.
         let tray = match Tray::new(tray_spec, move |event| match event {
-            TrayEvent::Activate { .. } => callbacks.update(|s, _| s.reveal()),
+            TrayEvent::Activate { .. } => callbacks.update(|s, tx| s.toggle(tx)),
             TrayEvent::Menu(id) => match id.as_str() {
                 "open" => callbacks.update(|s, _| s.reveal()),
                 "retry" => callbacks.update(|s, _| {
@@ -207,7 +216,7 @@ pub fn run() -> Result<(), String> {
                 return Vec::new();
             }
         };
-        tray.set_title("?");
+        tray.set_title("");
         tray.set_accessibility_label("Monk — connecting; session counts unknown");
         *retained.lock().unwrap() = Some(tray);
         let init_tray = retained.clone();
@@ -281,15 +290,11 @@ fn poll(s: &mut Shell, _: f64, tx: &mut Tx) -> bool {
     );
     if accessible != s.tray_copy {
         if let Some(tray) = s.tray.lock().unwrap().as_ref() {
-            let v = &s.panel.view;
-            let unknown = s.panel.health != Health::Connected || !v.all_discovered_current;
-            tray.set_title(format!(
-                "{} · {}{}",
-                v.known_needs_you,
-                v.known_working,
-                if unknown { " ?" } else { "" }
-            ));
-            tray.set_tooltip(&accessible);
+            let (needs_you, working, no_status) = summary_counts(&s.panel.view);
+            if let Err(error) = tray.set_icon(tray_icon([needs_you, working, no_status])) {
+                eprintln!("Monk: could not update menu-bar count chips: {error}");
+            }
+            tray.set_tooltip(tray_tooltip(s.panel.health));
             tray.set_accessibility_label(&accessible);
         }
         s.tray_copy = accessible;
@@ -346,12 +351,23 @@ fn shell_key(s: &mut Shell, event: &KeyEvent, tx: &mut Tx) -> bool {
     true
 }
 
-fn panel_view(s: &Shell, _: &mut Cx<Shell>) -> El {
+fn panel_view(s: &Shell, cx: &mut Cx<Shell>) -> El {
     let ink = Color::WHITE;
     let muted = Color::WHITE.alpha(0.72);
-    let line = |value: String| text(value).w_full().min_w(0.0).wrap_anywhere().color(muted);
+    let attention = rune::oklch(0.86, 0.16, 90.0);
+    let working = rune::oklch(0.78, 0.18, 145.0);
+    let selection = cx.accent().alpha(0.3);
+    let line = |value: String| {
+        text(value)
+            .w_full()
+            .min_w(0.0)
+            .shrink_by(0.0)
+            .wrap_anywhere()
+            .color(muted)
+    };
     let field = text_input(&s.edit, rune::tok::type_::BODY.lh(26.0))
         .key("search")
+        .shrink_by(0.0)
         .label("Search sessions")
         .single_line()
         .w_full()
@@ -361,7 +377,16 @@ fn panel_view(s: &Shell, _: &mut Cx<Shell>) -> El {
         .on_input_change(|s: &mut Shell, _| s.panel.search(s.edit.text.clone()))
         .on_input_key(shell_key)
         .on_submit(|s: &mut Shell, _| s.activate(s.panel.selected));
-    let mut body = col().w_full().gap(8.0).child(line(summary(&s.panel)));
+    let (needs_you, working_count, no_status) = summary_counts(&s.panel.view);
+    let mut body = col().w_full().gap(8.0).child(
+        row()
+            .w_full()
+            .flex_wrap()
+            .gap(8.0)
+            .child(text(format!("{needs_you} need you")).color(attention))
+            .child(text(format!("{working_count} working")).color(working))
+            .child(text(format!("{no_status} no status / unknown")).color(muted)),
+    );
     if matches!(
         s.panel.health,
         Health::AuthenticationRequired | Health::AuthenticationFailed
@@ -384,15 +409,11 @@ fn panel_view(s: &Shell, _: &mut Cx<Shell>) -> El {
             ));
     }
     for source in &s.panel.view.sources {
-        body = body.child(line(format!("Source {} / {} — {} · {} current / {} unknown / {} stale · complete snapshot: {} · reported text: {}",
-            source.runtime.runtime.0, source.runtime.boot.0, health_copy(source.health),
-            source.current, source.unknown, source.stale, source.capabilities.complete_snapshot,
-            source.capabilities.reported_text)));
-    }
-    if s.panel.view.sources.is_empty() {
-        body = body.child(line(
-            "No source inventory yet; counts are not proof of no sessions.".into(),
-        ));
+        body = body.child(line(format!(
+            "Source {} — {}",
+            source.runtime.runtime.0,
+            health_label(source.health)
+        )));
     }
     if let Some(error) = &s.shortcut_error {
         body = body.child(line(error.clone()));
@@ -403,7 +424,7 @@ fn panel_view(s: &Shell, _: &mut Cx<Shell>) -> El {
     let rows = s.panel.rows();
     if rows.is_empty() {
         body = body.child(line(if s.panel.query.is_empty() {
-            "No discovered sessions. Coverage may still be unknown.".into()
+            "No discovered sessions.".into()
         } else {
             "No matching sessions.".into()
         }));
@@ -413,6 +434,16 @@ fn panel_view(s: &Shell, _: &mut Cx<Shell>) -> El {
             Some(ref session) => session_label(session),
             None => format!("{} — no longer available", key.surface.0),
         };
+        let row_label = format!("{}  {label}", index + 1);
+        let status_start = row_label
+            .rfind(" — ")
+            .map_or(0, |offset| offset + " — ".len());
+        let status_color = match session.as_ref().map(|session| session.section) {
+            Some(Section::NeedsYou) => attention,
+            Some(Section::Working) => working,
+            _ => muted,
+        };
+        let status_span = Span::new(status_start, row_label.len()).color(status_color);
         body = body.child(
             col()
                 .key(format!("target-{index}"))
@@ -426,6 +457,12 @@ fn panel_view(s: &Shell, _: &mut Cx<Shell>) -> El {
                     },
                     index + 1
                 ))
+                .help(
+                    session
+                        .as_ref()
+                        .map(session_details)
+                        .unwrap_or_else(|| "Unavailable".into()),
+                )
                 .focusable(true)
                 .w_full()
                 .min_w(0.0)
@@ -433,19 +470,11 @@ fn panel_view(s: &Shell, _: &mut Cx<Shell>) -> El {
                 .padding(8.0)
                 .radius(6.0)
                 .fill(if index == s.panel.selected {
-                    rune::oklch(0.36, 0.06, 260.0)
+                    selection
                 } else {
                     Color::TRANSPARENT
                 })
-                .child(line(format!("{}  {label}", index + 1)).color(ink))
-                .child(line(match session.as_ref() {
-                    Some(session) => format!(
-                        "Progress: {}{}",
-                        progress(session.progress),
-                        last_known(session)
-                    ),
-                    None => "Unavailable".into(),
-                }))
+                .child(line(row_label).color(ink).spans(vec![status_span]))
                 .on_key_preview(shell_key)
                 .on_press(move |s: &mut Shell| {
                     s.panel.selected = index;
@@ -463,83 +492,27 @@ fn panel_view(s: &Shell, _: &mut Cx<Shell>) -> El {
             .child(text("Activate selected (Return)").color(ink))
             .on_press(|s: &mut Shell| s.activate(s.panel.selected)),
     );
-    if let Some(session) = s.panel.selected_session() {
-        body = body.child(line(format!("Details — surface {} · {:?} · {:?} · {:?}",
-            session.terminal.surface.0, session.terminal.incarnation, session.coverage, session.health)))
-            .child(line(format!("Child states: {:?}; exact route capability: {}; replacement safe: {}; acknowledgement supported: {}",
-                session.child_state_counts, session.exact_terminal_focus,
-                session.replacement_safe_focus, session.acknowledgement_supported)));
-        if session.records.is_empty() {
-            body = body.child(line(
-                if session.coverage == monk_core::Coverage::Current
-                    && session.health == Health::Connected
-                {
-                    "No reported records (confirmed empty).".into()
-                } else {
-                    "No current record knowledge (not confirmed empty).".into()
-                },
-            ));
-        }
-        for record in &session.records {
-            let r = &record.record.reported;
-            body = body
-                .child(line(format!(
-                    "Record {} — progress: {}{}",
-                    if r.id.0.is_empty() { "(root)" } else { &r.id.0 },
-                    progress(r.progress),
-                    last_known(session)
-                )))
-                .child(line(format!(
-                    "{} · {:?} · kind {} · parent {} · seq {} · attention generation {}{}",
-                    if r.id.0.is_empty() { "(root)" } else { &r.id.0 },
-                    r.state,
-                    r.kind.as_deref().unwrap_or("unknown"),
-                    record
-                        .parent
-                        .as_ref()
-                        .map(|id| if id.0.is_empty() { "(root)" } else { &id.0 })
-                        .unwrap_or("none"),
-                    r.updated_seq,
-                    record.record.attention.generation,
-                    if session.coverage != monk_core::Coverage::Current
-                        || session.health != Health::Connected
-                    {
-                        " — LAST KNOWN, not current"
-                    } else {
-                        ""
-                    }
-                )));
-        }
-    }
     col()
         .key("monk-panel")
         .role("dialog")
         .label("Monk session launcher")
         .w_full()
-        .h_full()
+        // Natural height below the cap; only the contents viewport shrinks when
+        // the intrinsic height exceeds it. Rune follows this fitted root height.
+        .max_h(s.max_panel_height)
         .min_h(0.0)
         .padding(16.0)
         .gap(10.0)
         .fill(rune::oklch(0.2, 0.0, 0.0))
-        .child(line(format!("Monk — {}", health_copy(s.panel.health))).color(ink))
+        .child(line(format!("Monk — {}", health_label(s.panel.health))).color(ink))
         .child(field)
-        .child(
-            line(match s.panel.selected_session() {
-                Some(session) => format!(
-                    "Selected progress: {}{}",
-                    progress(session.progress),
-                    last_known(session)
-                ),
-                None => "Selected progress: unavailable — select a session".into(),
-            })
-            .key("selected-progress")
-            .color(ink),
-        )
         .child(
             col()
                 .key("contents")
                 .w_full()
-                .grow(1.0)
+                // Keep the content-based flex basis. grow() sets it to zero,
+                // collapsing this viewport inside a content-fitted window.
+                .shrink()
                 .min_h(0.0)
                 .scroll(ScrollSpec::default())
                 .child(body),
@@ -548,6 +521,7 @@ fn panel_view(s: &Shell, _: &mut Cx<Shell>) -> El {
             row()
                 .role("button")
                 .label("Retry source connection")
+                .shrink_by(0.0)
                 .key("retry")
                 .focusable(true)
                 .child(text("Retry connection").color(ink))
@@ -561,47 +535,6 @@ fn panel_view(s: &Shell, _: &mut Cx<Shell>) -> El {
             "↑/↓ navigate · 1–9 / ⌘1–9 targets · Tab search · Return · Escape".into(),
         ))
         .child(line(format!("Global shortcut: {}", s.shortcut)))
-        .child(line(s.placement_notice.clone()))
-        .child(line(monk_core::PREVIEW_NOTICE.into()))
-}
-
-fn session_label(s: &SessionView) -> String {
-    format!(
-        "{} / {} / {} — {} · {:?}{}",
-        s.labels.window,
-        s.labels.workspace,
-        if s.labels.terminal.is_empty() {
-            &s.terminal.surface.0
-        } else {
-            &s.labels.terminal
-        },
-        match s.section {
-            monk_core::Section::NeedsYou => "Needs You",
-            monk_core::Section::Working => "Working",
-            monk_core::Section::OtherKnown => "Other known states",
-            monk_core::Section::StatusUnknown => "Status Unknown",
-        },
-        s.summary,
-        if s.coverage != monk_core::Coverage::Current || s.health != Health::Connected {
-            " (last known / status unknown)"
-        } else {
-            ""
-        }
-    )
-}
-
-fn last_known(session: &SessionView) -> &'static str {
-    if session.coverage != monk_core::Coverage::Current || session.health != Health::Connected {
-        " — last known / status unknown"
-    } else {
-        ""
-    }
-}
-
-fn progress(value: Option<f64>) -> String {
-    value
-        .map(|p| format!("{:.0}%", p * 100.0))
-        .unwrap_or_else(|| "unknown".into())
 }
 
 fn contains(d: &Display, x: f64, y: f64) -> bool {
@@ -629,17 +562,14 @@ fn display_at_tray(displays: &[Display], rect: [i32; 4]) -> Option<&Display> {
     }
 }
 
-fn tray_icon() -> TrayIcon {
-    const SIZE: u32 = 18;
-    let mut pixels = vec![0; (SIZE * SIZE * 4) as usize];
-    for y in 3..15 {
-        for x in 3..15 {
-            if !(5..13).contains(&x) || (y < 9 && (x == y || x == 17 - y)) {
-                pixels[((y * SIZE + x) * 4 + 3) as usize] = 255;
-            }
-        }
-    }
-    TrayIcon::rgba(SIZE, SIZE, pixels).template(true)
+fn tray_icon(counts: [usize; 3]) -> TrayIcon {
+    let standard = monk_app::tray_chips::render(counts, 1);
+    let retina = monk_app::tray_chips::render(counts, 2);
+    TrayIcon::rgba(standard.width, standard.height, standard.pixels)
+        .with_rgba(retina.width, retina.height, retina.pixels)
+        .point_size(standard.width as f32, standard.height as f32)
+        // A template image would discard the three semantic chip colors.
+        .template(false)
 }
 
 #[cfg(test)]
@@ -688,14 +618,10 @@ mod tests {
     }
 
     #[test]
-    fn unknown_progress_is_not_zero() {
-        assert_eq!(progress(None), "unknown");
-        assert_eq!(progress(Some(0.0)), "0%");
-    }
-
-    #[test]
     fn valid_activation_explicitly_stops_before_step_six() {
-        use monk_core::{Coverage, Incarnation, Labels, RuntimeKey, Section, Summary, TerminalKey};
+        use monk_core::{
+            Coverage, Incarnation, Labels, RuntimeKey, Section, SessionView, Summary, TerminalKey,
+        };
         let mut shell = Shell::new(Arc::new(Mutex::new(None)), "cmd+shift+m".into());
         let terminal = TerminalKey {
             runtime: RuntimeKey {
@@ -728,10 +654,98 @@ mod tests {
             Some("Exact-surface focus is not implemented (step 6)")
         );
         assert!(shell.panel.selected_session().is_some());
+        let mut rt = rune::Runtime::new(
+            shell,
+            panel_view,
+            PANEL_SIZE,
+            rune::Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        rt.frame(0.0);
+        let elements = rt.elements();
+        assert!(
+            elements.iter().any(|e| e
+                .help
+                .as_deref()
+                .is_some_and(|help| help.contains("Details — surface surface")
+                    && help.contains("Child states:")))
+        );
+        let visible = elements
+            .iter()
+            .filter_map(|e| e.text.as_deref())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(visible.contains("Monk — Connected"));
+        assert!(visible.contains("No Status · 0%"));
+        let contents = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("contents"))
+            .unwrap();
+        let target = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("target-0"))
+            .unwrap();
+        assert!(contents.rect[3] > 0.0);
+        assert!(target.rect[3] > 0.0);
+        assert!(target.rect[1] >= contents.rect[1]);
+        assert!(target.rect[1] + target.rect[3] <= contents.rect[1] + contents.rect[3] + 1.0);
+        assert!(!visible.contains("Details —"));
+        assert!(!visible.contains("existing status"));
+        assert!(!visible.contains("Placement"));
     }
 
     #[test]
-    fn retained_view_renders_search_retry_and_explicit_unknown_coverage() {
+    fn panel_fits_short_content_caps_overflow_and_shrinks_again() {
+        // A fixed-size test host lets its child use natural height, matching the
+        // fit_content_height native window's root layout without resizing a window.
+        fn host(s: &Shell, cx: &mut Cx<Shell>) -> El {
+            col().w_full().h_full().child(panel_view(s, cx))
+        }
+        fn height(rt: &rune::Runtime<Shell>, key: &str) -> f32 {
+            rt.elements()
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap()
+                .rect[3]
+        }
+        let shell = Shell::new(Arc::new(Mutex::new(None)), "cmd+shift+m".into());
+        let mut rt = rune::Runtime::new(shell, host, PANEL_SIZE, rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        let short = height(&rt, "monk-panel");
+        assert!(short > 0.0 && short < PANEL_SIZE.1);
+        assert!(
+            height(&rt, "contents") > 0.0,
+            "short lists must not collapse"
+        );
+        rt.update(|s, _| s.panel.message = Some("A long diagnostic line\n".repeat(80)));
+        rt.frame(1.0);
+        assert!((height(&rt, "monk-panel") - PANEL_SIZE.1).abs() < 1.0);
+        assert!(height(&rt, "message") > height(&rt, "contents"));
+        rt.update(|s, _| s.panel.message = None);
+        rt.frame(2.0);
+        assert!((height(&rt, "monk-panel") - short).abs() < 1.0);
+        rt.update(|s, _| {
+            s.max_panel_height = 400.0;
+            s.panel.message = Some("A long diagnostic line\n".repeat(80));
+        });
+        rt.frame(3.0);
+        assert!((height(&rt, "monk-panel") - 400.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn tray_toggle_dismisses_an_open_panel() {
+        let mut shell = Shell::new(Arc::new(Mutex::new(None)), "cmd+shift+m".into());
+        shell.panel.open();
+        let mut rt = rune::Runtime::new(shell, panel_view, PANEL_SIZE, rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.update(|s, tx| s.toggle(tx));
+        assert!(!rt.state.panel.is_open());
+    }
+
+    #[test]
+    fn retained_view_renders_search_retry_without_selected_progress() {
         let shell = Shell::new(Arc::new(Mutex::new(None)), "cmd+shift+m".into());
         let mut rt = rune::Runtime::new(
             shell,
@@ -745,7 +759,7 @@ mod tests {
         rt.frame(0.0);
         assert!(summary(&rt.state.panel).contains("totals unknown (not zero)"));
         assert!(rt.find("search").is_some());
-        assert!(rt.find("selected-progress").is_some());
+        assert!(rt.find("selected-progress").is_none());
         assert!(rt.find("retry").is_some());
         rt.update(|s, _| s.activate(0));
         assert!(
