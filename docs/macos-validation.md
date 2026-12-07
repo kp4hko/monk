@@ -11,6 +11,43 @@ Source: [delivery plan](PLAN-01-RUST-RUNE-CMUX-SPIKE.md), especially steps 0, 1,
 5–7. Record failures and blockers alongside passes; never infer a native pass
 from mocked tests, successful compilation, or an RPC success.
 
+## Step 5 implementation — native acceptance pending
+
+The shell now consumes the step-4 observer and implements the search/stable-target
+panel. This is **not covered by the earlier empty-shell pass**. See
+[Rune panel](rune-panel.md) for configuration and the complete native checklist.
+Headless panel/worker/placement tests pass. Following the macOS-only Clippy fixes,
+the user reports native build/automated tests and packaged-app launch pass. This
+supersedes the earlier Linux Rune compilation limitation for the reported native
+checks; exact commands/logs and current environment details have not been attached.
+Exact-surface execution/input handoff remains step 6 and is explicitly gated in
+the panel. Do not mark focus acceptance as passed.
+
+### User-reported step-5 native results
+
+| Check | Result |
+| --- | --- |
+| Build and automated tests | PASS, user-reported; logs/individual command outcomes not attached |
+| Launch packaged `.app` | PASS, user-reported |
+| No Dock icon; closed-panel lifetime; Quit | PASS, user-reported |
+| Tray activation and Ctrl+Alt+Cmd+K focus search | PASS, user-reported |
+| Escape and click-outside dismissal | PASS, user-reported |
+| Search and arrows | PASS, user-reported |
+| Digits, Return and clicks | PASS for reaching the explicit step-6 focus-not-implemented gate; not a focus pass |
+| Status updates preserve numbered targets | PASS, user-reported |
+| Closed targets after reopening | PASS, user clarified the closed terminal disappeared after reopening |
+| Same-opening closed-target slot | UNRUN natively: manipulating another window dismisses Monk on focus loss, as designed. Headless closure/tombstone tests pass; no native pass claimed |
+| Synthetic status display | PASS for user-observed record details, many working children and known-working session summary. Blocked-child/idle-root grouping and final confirmed-empty display not yet individually confirmed |
+| Progress visibility and replacement | PASS, user observed 42% → unknown → 0% during execution after the layout change, using the progress fixture. General text fit beyond the observed progress remains unverified |
+| Packaged-app disconnection/reconnection | PASS for user-observed cmux quit/relaunch: Monk showed “cmux not found” while cmux was closed, then returned to Connected automatically. Stale-record presentation and complete coverage are not established by this check |
+| Packaged-app Password entry | UNRUN |
+| Mixed-scale placement, primary-display fallback, Spaces/fullscreen | UNRUN |
+| VoiceOver | SKIPPED at user request; accessibility acceptance is not claimed |
+
+Current macOS/cmux versions, display setup, Monk revision/dirty state and test date
+were not supplied with this report; do not silently inherit the baseline host's
+versions. Shortcut conflicts and native focus handoff remain unverified.
+
 ## Reproduction and evidence
 
 Before testing, record date, Monk revision/dirty state, macOS version/build,

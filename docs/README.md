@@ -9,6 +9,8 @@
 - [cmux client](cmux-client.md) — step 3 transport/authentication/topology, headless command and pending native validation.
 - [cmux observation](cmux-observation.md) — step 4 subscription, atomic snapshots, topology reconciliation and replay/recovery; native validation pending.
 
+- [Rune panel](rune-panel.md) — step 5 shell, observer wiring, search/stable navigation, configuration and outstanding native gates.
+
 ## Validation and evidence
 
 - [Native test results](macos-test-results-2026-12-06.md) — automated checks and user-confirmed native behavior.

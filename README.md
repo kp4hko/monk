@@ -8,8 +8,11 @@ Rust and Rune. See the [design](docs/DESIGN.md),
 ## Current state
 
 **Step 0's limited compatibility baseline is closed; step 1's scaffold exit passes.**
-This is a validated empty accessory shell and compatibility tooling, **not a working
-session monitor**. The three-crate workspace, pinned Rune/toolchain/patches/lockfile,
+The step-5 Rune panel is now wired to the step-4 observer, with headless navigation
+and worker tests; its changed native shell still needs macOS validation. Exact-surface
+focus execution remains step 6, explicitly unavailable in the panel. See the
+[panel implementation and native checklist](docs/rune-panel.md).
+The three-crate workspace, pinned Rune/toolchain/patches/lockfile,
 macOS packaging, native Rune examples and external cmux access checks have been
 exercised. Sanitized live status/chunk, topology and lifecycle evidence is retained;
 Password authentication and mode-change revocation pass.
@@ -24,13 +27,14 @@ The workspace separates `monk-core` (headless state), `monk-cmux`
 (headless adapter), and `monk-app` (macOS Rune UI). Step 2's core reducer and
 step 3's request/authentication/topology client have headless regression tests.
 See [core state](docs/core-state.md) and [cmux client](docs/cmux-client.md).
-The app is still an empty shell, not wired to the adapter.
+The app uses the observer through bounded ordered updates; see [Rune panel](docs/rune-panel.md)
+for configuration, authentication and navigation.
 
 ```sh
 # From the repository root:
 cargo metadata --locked --no-deps --format-version 1
 cargo fmt --all -- --check
-cargo test --locked -p monk-core -p monk-cmux
+cargo test --workspace --locked
 # Read-only cmux inventory (Automation mode; no credential arguments):
 cargo run --locked -p monk-cmux --example inventory -- --socket /absolute/cmux.sock
 # On macOS 14+:
@@ -54,10 +58,10 @@ or a production distribution pipeline. Locked builds do not promise byte-for-byt
 reproducibility across different SDKs or toolchains.
 
 The planned app is a live preview, not complete status coverage: quiet existing
-cmux sessions can remain unknown. Event streaming/recovery, app worker channels,
-full keyboard panel and exact-surface focus still require later implementation.
-The Rust client's native inventory/access checklist passes by user confirmation;
-Finder-launched app discovery and live Rust Password login/revocation remain
-pending. Fake-server tests alone are not a live compatibility claim.
+cmux sessions can remain unknown. Event streaming/recovery, app worker channels
+and keyboard navigation are implemented; native panel acceptance and exact-surface
+focus remain outstanding. The Rust client's native inventory/access and step-4
+recovery/Password checks have recorded results; Finder-launched app access and the
+changed panel remain unverified. Fake-server tests alone are not a live compatibility claim.
 Broader recovery/UI/focus acceptance tests remain outstanding; the baseline does
 not imply complete coverage or safe terminal-incarnation detection.

@@ -1559,8 +1559,14 @@ dependencies = [
 name = "monk-app"
 version = "0.1.0"
 dependencies = [
+ "monk-cmux",
  "monk-core",
+ "nix",
  "rune",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]

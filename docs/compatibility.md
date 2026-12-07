@@ -132,7 +132,9 @@ Step 4's stream subscription/reconciliation and bounded worker channels are now
 implemented. Native chunk/lifecycle, same-boot replay, retention gap, workspace and
 cross-window moves, closure, restart, Password-mode observation/revocation and default-bound
 overflow/stress checks are recorded in
-[step-4 results](macos-step4-results-2026-12-06.md). The app is not yet wired to the adapter.
+[step-4 results](macos-step4-results-2026-12-06.md). The step-5 app is now wired to the adapter; see [Rune panel](rune-panel.md).
+Its changed native UI, Finder-launched access and secure password entry have not
+yet been validated on macOS; earlier empty-shell passes do not certify them.
 A newly investigated pinned-server backpressure limitation can interrupt bulk replay;
 Monk conservatively invalidates coverage after three incomplete replay disconnects with
 no committed-prefix progress rather than looping forever or claiming continuity. See
