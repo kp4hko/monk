@@ -20,9 +20,9 @@ OSC 7501 is a program-to-terminal protocol, not a discovery or subscription API.
 
 **Stock cmux supports a live preview, not complete discovery.** Each change carries the current records for that terminal, possibly in chunks. There is no documented query for all current OSC 7501 records, and bounded replay cannot recover a quiet terminal whose last change is no longer retained. Listing surfaces tells Monk what exists, not what those surfaces last reported. Complete cmux coverage would require an upstream snapshot of current records with a cursor that can be used to resume the same stream. Monk does not maintain cmux and does not gate its MVP on that change arriving. A richer cmux panel also requires opt-in access to the omitted text; it is not required for the structured-status MVP.
 
-**Delivery order: cmux preview → Rex → Herdr Core → possible Orca/T3 Code adapters.** Rex and Herdr Core expose current-record queries and live updates, making them the planned path to complete startup and recovery without waiting for cmux changes. These are documented capabilities, not completed integration tests: verify supported builds, ordering, recovery, and macOS navigation before claiming full support. Coverage is per runtime, not machine-wide; adding Rex or Herdr does not resolve unknown statuses inside cmux.
+**Delivery order: cmux preview → Rex → polish → Herdr Core → multiplexers → emulators → VS Code Agent Host → Orca → T3 Code.** Rex and Herdr Core expose current-record queries and live updates, making them the planned path to complete startup and recovery without waiting for cmux changes. These are documented capabilities, not completed integration tests: verify supported builds, ordering, recovery, and macOS navigation before claiming full support. Coverage is per runtime, not machine-wide; adding Rex or Herdr does not resolve unknown statuses inside cmux.
 
-Neither mode needs a PTY wrapper, a Monk-specific bridge, or changes to how agents launch. Programs must emit OSC 7501 natively. Monk does not infer status from screen contents, transcripts, or sidebar display strings. Rex and Herdr Core follow cmux through adapters. Orca and T3 Code are later candidates whose agent/thread APIs would broaden the OSC-only scope; they are not MVP dependencies.
+Neither mode needs a PTY wrapper, a Monk-specific bridge, or changes to how agents launch. Programs must emit OSC 7501 natively. Monk does not infer status from screen contents, transcripts, or sidebar display strings. Rex and Herdr Core follow cmux through adapters. VS Code Agent Host, Orca, and T3 Code are later candidates, evaluated in that order after multiplexers and emulators, whose agent/session APIs would broaden the OSC-only scope; they are not MVP dependencies.
 
 ## Experience
 
@@ -165,7 +165,7 @@ Findings below are from official documentation and published API/source contract
 
 Sources: [Server API](https://www.superlogical.com/rex/docs/automate/server-api), [method reference](https://www.superlogical.com/rex/docs/reference/api), [Lua/block methods](https://www.superlogical.com/rex/docs/reference/lua), [events](https://www.superlogical.com/rex/docs/reference/events).
 
-#### Herdr Core — following Rex, planned complete coverage
+#### Herdr Core — following Rex and polish, planned complete coverage
 
 - Integrate **Herdr Core**, used by the Herdr app, not the separate Herdr TUI server/API. Their sessions and contracts are not interchangeable.
 - `terminal.list` / `terminal.get` expose stored root `status`, additional `records`, `reported`, and `status_ms`. Records include structured status and optional `app`, `title`, and `msg`. Silence does not erase stored status; never-reporting programs are unreported, not inferred idle. `status_ms` describes a root-state change, not uptime or last terminal output.
@@ -176,7 +176,7 @@ Sources: [Server API](https://www.superlogical.com/rex/docs/automate/server-api)
 
 Sources: [Core API/event contract](https://github.com/herdrdev/herdr-core/blob/master/schema/README.md), [OpenRPC schema](https://github.com/herdrdev/herdr-core/blob/master/schema/hc.openrpc.json), [Core versus TUI](https://herdr.dev/getting-started).
 
-#### Orca and T3 Code — candidates after Rex and Herdr
+#### Orca and T3 Code — candidates after VS Code Agent Host
 
 These expose runtime-specific agent state rather than a common OSC record contract. Supporting them would explicitly broaden Monk beyond protocol-native terminal monitoring. They discover state within their own runtimes, not arbitrary agents elsewhere.
 
@@ -184,6 +184,69 @@ These expose runtime-specific agent state rather than a common OSC record contra
 - **T3 Code:** its documented external MCP interface supports read-only thread inventory/details (`t3_thread_list`, `t3_thread_read`), run waits, and milestone subscriptions including needs-input and settled outcomes. Follow pagination and re-read current thread state after gaps; milestone retention is bounded and restart-sensitive, not a complete replication stream. Map thread/run state, approvals/questions, archived/settled state, and background work deliberately rather than treating them as OSC states. Returned web links are navigation candidates; exact native-window focus is unverified. First-party HTTP/RPC snapshot/sequence subscriptions are richer but require a deliberate version-pinned integration if used instead of external MCP.
 
 Sources: [Orca CLI](https://orca.dev/docs/cli/reference), [Orca plugin API](https://github.com/stablyai/orca/blob/main/skill-guides/orca-plugin-authoring/references/host-api.md), [Orca events](https://github.com/stablyai/orca/blob/main/skill-guides/orca-plugin-authoring/references/events.md), [T3 external clients](https://github.com/pingdotgg/t3code/blob/main/docs/user/outside-agents.md), [T3 MCP contracts](https://github.com/pingdotgg/t3code/blob/main/packages/contracts/src/orchestratorMcp.ts).
+
+#### IDE AI sessions — no universal extension-status API
+
+These findings concern native IDE agent/chat sessions, not programs running in integrated terminals. No documented, generic host API was established for observing every AI coding extension across VS Code, IntelliJ IDEA, PyCharm, Cursor, Windsurf, and Zed. An installed or activated extension, visible tool window, status-bar label, or shared sessions UI does not establish semantic agent status. OSC 7501 does not expose native chat sessions or make integrated-terminal records externally readable by itself.
+
+Supporting IDE session APIs would explicitly broaden Monk beyond OSC-only monitoring, like Orca and T3 Code. VS Code Agent Host is the strongest direct-adapter candidate from this research. Other approaches generally require agent-specific contracts, hooks, companion plugins, or launch proxies; none is implicitly authorized by this research or changes the delivery order. Evaluate VS Code Agent Host after multiplexers and emulators, before Orca and T3 Code. Findings are documentation/source research, not local integration tests. Current Cursor and Windsurf documentation includes redirects and product/version differences; verify contracts against the installed build rather than assuming successor documentation applies to older releases.
+
+**VS Code Agent Host — promising direct protocol adapter, limited to host-managed sessions**
+
+- Agent Host Protocol (AHP) is an external, agent-agnostic JSON-RPC protocol with session inventory, subscriptions, initial state snapshots, and ordered actions. A possible `VsCodeAgentHostAdapter` would connect to an accessible, authenticated host that already owns the user's sessions. Starting a separate `code agent host` does not prove access to existing IDE sessions; verify endpoint discovery, permissions, and installed-version support first.
+- Fetch the session catalogue through `listSessions`, following pagination where supported, and track `root/sessionAdded`, `root/sessionRemoved`, and `root/sessionSummaryChanged`. Subscribe to the root channel before listing, buffer changes, and verify catalogue/query ordering under concurrent creation, removal, and updates. Root catalogue notifications are ephemeral and are not replayed: re-list after reconnect. Session/chat subscriptions provide snapshots followed by ordered actions, with reconnect replay or fresh snapshots; verify the negotiated version's recovery boundaries and host identity across restart.
+- Session statuses include `InProgress`, `InputNeeded`, `Idle`, and `Error`. They are bit flags, not mutually exclusive values; `InputNeeded` includes `InProgress`. Detailed pending requests distinguish tool confirmation, questions, and authentication. Do not equate idle with successful completion: use structured turn outcomes, and keep unread, archived, pending-input, and execution state separate. Summary notifications may be coalesced; do not promise lossless attention transitions from catalogue changes alone.
+- Coverage is only the connected host's sessions. Legacy Local/extension-host chats and arbitrary extensions' private webviews are not automatically included. The proposed `chatSessionsProvider` extension API contributes a provider's own sessions; it is not a stable external observer API for every provider. Cursor and Windsurf being VS Code forks does not establish AHP support.
+- Verify exact-session navigation and native-window raising separately; a session resource URI or subscription does not establish a desktop focus route. Keep the adapter read-only: do not create/resume sessions, submit prompts, respond to pending approvals, or register tools merely to observe status. Prefer summary/status fields, minimize richer session subscriptions, and do not reconstruct state from conversation text or persist prompt/tool payloads incidentally exposed by the protocol.
+
+Sources: [Agent Host architecture, scope, and standalone host](https://code.visualstudio.com/docs/agents/concepts/agent-host), [AHP catalogue and notifications](https://microsoft.github.io/agent-host-protocol/specification/root-channel.html), [session status and requests](https://microsoft.github.io/agent-host-protocol/reference/session.html), [reconnect lifecycle](https://microsoft.github.io/agent-host-protocol/specification/lifecycle.html), [proposed session-provider API](https://github.com/microsoft/vscode/blob/main/src/vscode-dts/vscode.proposed.chatSessionsProvider.d.ts).
+
+**IntelliJ IDEA and PyCharm — no qualifying generic AI-session observer established**
+
+- JetBrains states that AI Assistant does not provide APIs for third-party plugins. IntelliJ Platform tool-window/content APIs can enumerate and activate UI containers, but tabs need not correspond to conversations and visibility is not working/blocked/done state. A companion plugin could supply IPC and some navigation, but would still need a supported semantic status source; private AI Assistant/Junie classes would be version-coupled integrations, not a generic solution.
+- The bundled IDE MCP server exposes project/code/search/execution tools, not a documented AI-session inventory, lifecycle subscription, or exact-chat focus API. AI Assistant consuming MCP tools is also a different direction of integration.
+- Custom ACP agent configuration is a possible opt-in proxy boundary, not passive discovery of all existing IDE chats. Junie hooks are harness-specific and differ between CLI and ACP modes; do not assume completion or permission hooks fire in every host. Permission hooks can influence approval behavior, so a future monitoring exception must prove it cannot approve, deny, or otherwise change the workflow accidentally. Neither hooks nor a companion plugin is part of the current plan.
+
+Sources: [JetBrains public API statement](https://platform.jetbrains.com/t/service-listener-in-ai-assistant-plugin-for-checking-agent-installments/5107), [tool-window SDK](https://plugins.jetbrains.com/docs/intellij/tool-windows.html), [IDEA MCP server](https://www.jetbrains.com/help/idea/mcp-server.html), [PyCharm MCP server](https://www.jetbrains.com/help/pycharm/mcp-server.html), [custom ACP agents](https://www.jetbrains.com/help/ai-assistant/acp.html), [Junie hooks and host limitations](https://junie.jetbrains.com/docs/junie-cli-hooks.html).
+
+**Cursor and Windsurf — hooks are instrumentation, not complete local-session discovery**
+
+- **Cursor:** local Agent hooks document session start/end, prompt submission, tool activity, and `stop` outcomes such as completed/aborted/error, correlated by conversation/generation IDs. No supported local list-all/current-status snapshot plus recovery contract was established. A pre-tool hook is not proof that an approval dialog is open, and stop describes an agent loop/turn rather than necessarily a completed task. Cloud/background-agent APIs are separate runtime sources; their inventory does not establish coverage of local IDE conversations, and waiting for background work is not waiting for human approval.
+- **Windsurf:** Cascade hooks document `pre_user_prompt`, tool pre/post events, and `post_cascade_response`, correlated by trajectory/execution IDs. These can instrument activity and response completion but do not establish authoritative approval-wait status or quiet-session discovery/recovery. Analytics and post-response transcript exports are not substitutes for live status. Do not read transcripts to fill missing state.
+- Both require explicit hook installation/configuration and a forwarding destination for Monk. Without an authoritative current-state query, missed callbacks leave coverage unknown; silence cannot establish idle or completion. Defer local support under the present no-hooks/no-bridge policy. Any future exception must declare partial coverage, reconcile after loss where possible, and verify exact-conversation focus independently.
+
+Sources: [Cursor hooks](https://cursor.com/docs/hooks), [Cursor cloud-agent API](https://cursor.com/docs/cloud-agent/api/endpoints), [Cascade hook contract](https://docs.windsurf.com/zh/windsurf/cascade/hooks), [Windsurf analytics](https://docs.windsurf.com/windsurf/accounts/api-reference/cascade-analytics).
+
+**Zed and ACP — agent integration is not an editor-wide observer API**
+
+- No supported external API was established for enumerating all existing Zed agent threads, subscribing to their semantic status, and focusing an exact thread. The public extension API and documented CLI do not establish that contract. Opening the Agent Panel or activating Zed is not exact-session navigation.
+- ACP normally connects an editor client to an agent subprocess over stdio. On a connection it controls, a client/proxy can track prompt turns, updates, permission requests, and stop reasons. Optional `session/list` enumerates sessions known to that agent, not every session in the editor, and its standard metadata is not an authoritative live status snapshot. Do not load/resume a session merely to monitor it or assume a second connection is a passive observer.
+- An explicitly configured ACP forwarding proxy could expose status for traffic passing through it, but changes agent launches and introduces a Monk-specific bridge. It would not discover arbitrary already-running Zed/JetBrains sessions. ACP support alone therefore does not qualify either IDE as a direct source. MCP tool support and terminal bells likewise do not supply a semantic session-status feed.
+
+Sources: [Zed extension API](https://github.com/zed-industries/zed/blob/main/crates/extension_api/src/extension_api.rs), [Zed CLI](https://zed.dev/docs/reference/cli), [ACP transports and roles](https://agentclientprotocol.com/protocol/v1/transports), [ACP prompt lifecycle](https://agentclientprotocol.com/protocol/v1/prompt-turn), [ACP session listing](https://agentclientprotocol.com/protocol/v1/session-list).
+
+#### Codex Desktop and Claude Desktop — deferred direct app sources
+
+These are agent-specific desktop sources, not OSC 7501 collectors. Supporting them would explicitly broaden Monk's scope like Orca and T3 Code. Public documentation and upstream reports establish research candidates, not tested integrations. Neither changes the delivery order or blocks the cmux → Rex MVP.
+
+**Codex Desktop — promising status schema, existing-runtime access unverified**
+
+- The documented Codex App Server exposes `thread/list`, `thread/read`, `thread/loaded/list`, `thread/status/changed`, and turn completion events. Thread runtime states include `notLoaded`, `idle`, `systemError`, and `active` with flags such as `waitingOnApproval`. These are agent/thread states, not OSC records; map them deliberately rather than equating idle with done or a tool error with session failure.
+- Connecting to a separately launched `codex app-server` does not establish access to Desktop's live runtime. Stored threads may be visible while their active turns belong to another app-server instance. An upstream issue reports this existing-Desktop-thread attachment gap; it is evidence of a limitation to investigate, not a normative API guarantee.
+- Before promoting an adapter, establish a supported, authenticated external connection to the app-server that owns existing Desktop sessions. Verify quiet-session discovery, notification subscription scope, snapshot/update ordering, reconnect reconciliation, pending-approval visibility, and runtime identity across restart. Do not resume or load threads merely to monitor them: those operations can change runtime state and do not prove attachment to Desktop's active turn.
+- Exact thread navigation and native-window raising remain separate, unverified capabilities. Do not infer live status from stored history, rollout files, database timestamps, or Desktop labels to fill the attachment gap.
+
+Sources: [App Server API](https://developers.openai.com/codex/app-server/), [upstream existing-Desktop-thread attachment report](https://github.com/openai/codex/issues/25914).
+
+**Claude Desktop — no qualifying existing-session status contract established**
+
+- Distinguish the Code tab, Cowork, and ordinary chat; an integration for one does not establish coverage of the others. The researched Code-tab documentation does not establish an external current-status snapshot plus subscription API for existing Desktop sessions. Claude Code SDKs, hooks, and agent-facing tools are not automatically a passive external monitoring contract.
+- Cowork documents OpenTelemetry export for Team and Enterprise plans, requiring explicit organization configuration and a compatible Desktop build. Settings are loaded when a session starts, so enabling export does not establish coverage of already-running sessions. This Cowork monitoring configuration explicitly excludes Code-tab sessions.
+- Cowork events describe prompts, model responses, API requests/errors, tool results, and permission decisions. A permission decision event does not establish an observable queue of requests awaiting approval; a response or successful tool result does not necessarily mean the task is done. No authoritative current-status snapshot, replay/recovery boundary, or complete lifecycle contract was established from this telemetry interface. Silence must not be interpreted as idle or completed.
+- Enterprise Compliance APIs provide session metadata and transcripts, but explicitly document no server-side lifecycle `status` for local sessions, including local Cowork and Claude Code sessions. They are not a substitute for live local status and their transcript surface is outside Monk's privacy boundary.
+- Defer direct support until a qualifying external contract exists. Any future opt-in telemetry adapter would require an explicit product exception for configuration and collection, metadata-only privacy review, partial-coverage labeling, and separate validation of exact-session navigation. Do not introduce transcript scraping, hooks, or a forwarding helper implicitly.
+
+Sources: [Claude Code Desktop](https://code.claude.com/docs/en/desktop), [Cowork monitoring and event contract](https://claude.com/docs/cowork/monitoring), [Compliance session coverage and local-status limitations](https://platform.claude.com/docs/en/manage-claude/compliance-sessions).
 
 #### Zellij and tmux — multiplexer source candidates
 
@@ -315,27 +378,35 @@ Build the real status item, anchored panel, global shortcut, and exact-surface f
 
 Implement `RexAdapter` using existing current-record queries and event subscriptions. Verify snapshot/event ordering, discovery of quiet pre-existing sessions, lifecycle, reconnect recovery, and exact native-app navigation against a pinned release. This is the path to full MVP, not a wait for a cmux snapshot API. Ship the Rune panel, structured search, keyboard navigation, attention reducer, connection health, and opt-in notifications once these acceptance gates pass. Keep cmux available with explicit preview/partial-coverage labeling.
 
-### 3. Herdr Core — second planned full adapter
+### 3. Polish
+
+Add a pinnable panel, optional recent-project history, and notification coordination before expanding to Herdr Core. Enable rich OSC text per adapter after its schema and privacy behavior are verified; cmux still requires opt-in upstream exposure. Apply the same gates to later adapters. Never reconstruct text from sidebar strings.
+
+### 4. Herdr Core — second planned full adapter
 
 Implement `HerdrCoreAdapter` using subscription snapshots, replacement status events, and `missed` recovery. Verify root/child and text semantics, identity across core restart, and quiet-session discovery. Resolve native Herdr app navigation separately; if unavailable, label the adapter as complete-status but navigation-limited rather than claiming the full experience. Do not substitute Herdr TUI's different API.
 
-### 4. Evaluate Orca and T3 Code
-
-After Rex and Herdr, evaluate supported external APIs, state mappings, authentication, synchronization, and navigation. Decide explicitly whether to broaden the OSC-only scope and whether any plugin or version-coupled internal integration is acceptable. Neither candidate blocks the MVP.
-
-### 5. Polish
-
-Add a pinnable panel, optional recent-project history, and notification coordination. Enable rich OSC text per adapter after its schema and privacy behavior are verified; cmux still requires opt-in upstream exposure. Never reconstruct text from sidebar strings.
-
-### 6. Zellij and tmux — multiplexer source adapters
+### 5. Zellij and tmux — multiplexer source adapters
 
 Evaluate `ZellijAdapter` and `TmuxAdapter` as direct OSC sources independent of the outer emulator, including Ghostty. Verify status coverage, lifecycle, and recovery against pinned releases; test exact inner-pane selection separately from outer-window navigation. Decide OSC provenance, any opt-in forwarding bridge, and duplicate-source ownership explicitly using the multiplexer research requirements above.
 
-### 7. Additional terminal emulators and terminal runtimes
+### 6. Additional terminal emulators and terminal runtimes
 
-Prioritize TUIOS and Contour for direct record APIs, with Contour gated on a verified release or supported development build. Evaluate kitty next if sampled polling or an opt-in watcher bridge is acceptable; consider diri, termio, and iTerm2 only after proving OSC provenance and deciding whether reduced, aggregated status is sufficient. Apply the research promotion gates for coverage, recovery, lifecycle, and separate native navigation before claiming support; none changes the cmux → Rex → Herdr MVP order.
+Prioritize TUIOS and Contour for direct record APIs, with Contour gated on a verified release or supported development build. Evaluate kitty next if sampled polling or an opt-in watcher bridge is acceptable; consider diri, termio, and iTerm2 only after proving OSC provenance and deciding whether reduced, aggregated status is sufficient. Apply the research promotion gates for coverage, recovery, lifecycle, and separate native navigation before claiming support; none of these candidates blocks the cmux → Rex MVP.
 
 Defer Ghostty, WezTerm, Alacritty, Rio, foot, and Windows Terminal until a qualifying external OSC status contract is established; foot and Windows Terminal also require a deliberate platform expansion.
+
+### 7. Evaluate VS Code Agent Host
+
+After multiplexers and emulators, evaluate a `VsCodeAgentHostAdapter`. Decide explicitly whether to broaden the OSC-only scope. Verify read-only access to the existing session-owning Agent Host, authentication, state mappings, catalogue reconciliation, session subscription recovery, and exact-session native navigation; coverage must exclude unsupported extension-host/private chats explicitly. This candidate does not block the MVP. Keep IntelliJ IDEA/PyCharm, local Cursor/Windsurf, and Zed deferred until a qualifying observer contract exists or an explicit product decision permits hooks, companion plugins, or ACP proxies.
+
+### 8. Evaluate Orca
+
+After VS Code Agent Host, evaluate Orca's supported external APIs, state mappings, authentication, inventory reconciliation, and navigation. Decide explicitly whether any forwarding plugin or version-coupled internal integration is acceptable. Apply the non-OSC scope decision and coverage requirements independently; evaluating AHP does not automatically authorize Orca support. Orca does not block the MVP.
+
+### 9. Evaluate T3 Code
+
+After Orca, evaluate T3 Code's external MCP interface, state mappings, authentication, pagination, bounded milestone recovery, and navigation. Decide explicitly whether a version-pinned first-party HTTP/RPC integration is acceptable instead. Apply the non-OSC scope decision and coverage requirements independently. T3 Code does not block the MVP.
 
 ## Acceptance tests
 
