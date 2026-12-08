@@ -253,6 +253,285 @@ fn closed(seq: u64) -> Value {
 }
 
 #[tokio::test]
+async fn stale_request_recovers_on_same_click_without_losing_stream_status() {
+    let socket = Socket::new();
+    let (cancel, mut rx, focus, task) = socket.start_with_focus(true);
+    let mut stream = subscribe(&socket, true, None, 0, 0).await;
+    let mut rpc = socket.accept().await;
+    authenticate(&mut rpc, true).await;
+    let req = request(&mut rpc, "window.list").await;
+    inventory(&mut rpc, req).await;
+    let mut blocked = status(1, 10, 100, 1, 0);
+    blocked["payload"]["records"][0]["state"] = json!("blocked");
+    send(&mut stream, blocked.clone()).await;
+    let baseline = until(&mut rx, |o| o.committed_cursor == Some(1)).await;
+    let intent = FocusIntent {
+        terminal: terminal(&baseline, 10).unwrap().key.clone(),
+    };
+    drop(rpc); // cmux closes its idle request socket, not the event stream.
+    let result = focus_request(&focus, intent.clone()).await;
+    let mut fresh = socket.accept().await;
+    authenticate(&mut fresh, true).await;
+    let req = request(&mut fresh, "window.list").await;
+    // While replacement inventory is outstanding, the original stream still
+    // publishes current blocked status, rather than resetting it to unknown.
+    blocked["seq"] = json!(2);
+    blocked["payload"]["snapshot_id"] = json!(id(101));
+    send(&mut stream, blocked).await;
+    let during = until(&mut rx, |o| o.committed_cursor == Some(2)).await;
+    assert_eq!(during.health, Health::Connected);
+    assert_eq!(terminal(&during, 10).unwrap().coverage, Coverage::Current);
+    assert_eq!(during.core.view().known_needs_you, 1);
+    inventory(&mut fresh, req).await;
+    let req = request(&mut fresh, "surface.focus").await;
+    reply(
+        &mut fresh,
+        req,
+        json!({"window_id":id(3),"workspace_id":id(4),"surface_id":id(10)}),
+    )
+    .await;
+    let req = request(&mut fresh, "window.focus").await;
+    reply(&mut fresh, req, json!({"window_id":id(3)})).await;
+    assert_eq!(bounded(result).await.unwrap().unwrap().key, intent.terminal);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), socket.listener.accept())
+            .await
+            .is_err(),
+        "request recovery restarted the event stream"
+    );
+    stop(cancel, task, &mut stream, &mut fresh).await;
+}
+
+#[tokio::test]
+async fn request_denial_during_read_only_inventory_recovers_before_focus() {
+    let socket = Socket::new();
+    let (cancel, mut rx, focus, task) = socket.start_with_focus(false);
+    let mut stream = subscribe(&socket, false, None, 0, 0).await;
+    let mut rpc = socket.accept().await;
+    authenticate(&mut rpc, false).await;
+    let req = request(&mut rpc, "window.list").await;
+    inventory(&mut rpc, req).await;
+    let baseline = until(&mut rx, |o| terminal(o, 10).is_some()).await;
+    let result = focus_request(
+        &focus,
+        FocusIntent {
+            terminal: terminal(&baseline, 10).unwrap().key.clone(),
+        },
+    )
+    .await;
+    let req = request(&mut rpc, "window.list").await;
+    send(
+        &mut rpc,
+        json!({"id":req["id"],"ok":false,"error":{"code":"access_denied"}}),
+    )
+    .await;
+    let mut fresh = socket.accept().await;
+    authenticate(&mut fresh, false).await;
+    let req = request(&mut fresh, "window.list").await;
+    inventory(&mut fresh, req).await;
+    let req = request(&mut fresh, "surface.focus").await;
+    reply(
+        &mut fresh,
+        req,
+        json!({"window_id":id(3),"workspace_id":id(4),"surface_id":id(10)}),
+    )
+    .await;
+    let req = request(&mut fresh, "window.focus").await;
+    reply(&mut fresh, req, json!({"window_id":id(3)})).await;
+    assert!(bounded(result).await.unwrap().is_ok());
+    eof(&mut rpc).await;
+    stop(cancel, task, &mut stream, &mut fresh).await;
+}
+
+#[tokio::test]
+async fn lost_focus_reply_reconnects_without_repeating_activation() {
+    let socket = Socket::new();
+    let (cancel, mut rx, focus, task) = socket.start_with_focus(false);
+    let mut stream = subscribe(&socket, false, None, 0, 0).await;
+    let mut rpc = socket.accept().await;
+    authenticate(&mut rpc, false).await;
+    let req = request(&mut rpc, "window.list").await;
+    inventory(&mut rpc, req).await;
+    let baseline = until(&mut rx, |o| terminal(o, 10).is_some()).await;
+    let result = focus_request(
+        &focus,
+        FocusIntent {
+            terminal: terminal(&baseline, 10).unwrap().key.clone(),
+        },
+    )
+    .await;
+    let req = request(&mut rpc, "window.list").await;
+    inventory(&mut rpc, req).await;
+    let _sent = request(&mut rpc, "surface.focus").await;
+    drop(rpc); // It may have executed; only the reply was lost.
+    assert_eq!(
+        bounded(result).await.unwrap(),
+        Err(FocusError::Adapter(Error::Disconnected))
+    );
+    eof(&mut stream).await;
+    let mut stream = subscribe(&socket, false, Some(0), 0, 0).await;
+    let mut rpc = socket.accept().await;
+    authenticate(&mut rpc, false).await;
+    let req = request(&mut rpc, "window.list").await;
+    inventory(&mut rpc, req).await;
+    until(&mut rx, |o| {
+        o.health == Health::Connected && terminal(o, 10).is_some()
+    })
+    .await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), rpc.fill_buf())
+            .await
+            .is_err(),
+        "possibly completed focus was replayed"
+    );
+    stop(cancel, task, &mut stream, &mut rpc).await;
+}
+
+#[tokio::test]
+async fn fresh_connection_denial_and_auth_failures_do_not_retry() {
+    for (code, expected) in [
+        ("access_denied", Error::Denied),
+        ("auth_required", Error::AuthenticationRequired),
+        ("auth_failed", Error::AuthenticationFailed),
+    ] {
+        let socket = Socket::new();
+        let (_cancel, _rx, task) = socket.start(false);
+        let mut peer = socket.accept().await;
+        let req = request(&mut peer, "system.capabilities").await;
+        send(
+            &mut peer,
+            json!({"id":req["id"],"ok":false,"error":{"code":code}}),
+        )
+        .await;
+        assert_eq!(bounded(task).await.unwrap(), Err(expected));
+        eof(&mut peer).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), socket.listener.accept())
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn established_auth_failures_stop_without_resubmitting_credentials() {
+    for (code, expected) in [
+        ("auth_required", Error::AuthenticationRequired),
+        ("auth_failed", Error::AuthenticationFailed),
+    ] {
+        let socket = Socket::new();
+        let (_cancel, mut rx, task) = socket.start(true);
+        let mut stream = subscribe(&socket, true, None, 0, 0).await;
+        let mut rpc = socket.accept().await;
+        authenticate(&mut rpc, true).await;
+        let req = request(&mut rpc, "window.list").await;
+        inventory(&mut rpc, req).await;
+        until(&mut rx, |o| terminal(o, 10).is_some()).await;
+        send(&mut stream, json!({"type":"error","error":{"code":code}})).await;
+        assert_eq!(bounded(task).await.unwrap(), Err(expected));
+        tokio::join!(eof(&mut stream), eof(&mut rpc));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), socket.listener.accept())
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn established_stream_denial_retries_once_but_fresh_denial_stops() {
+    let socket = Socket::new();
+    let (_cancel, mut rx, task) = socket.start(false);
+    let mut stream = subscribe(&socket, false, None, 0, 0).await;
+    let mut rpc = socket.accept().await;
+    authenticate(&mut rpc, false).await;
+    let req = request(&mut rpc, "window.list").await;
+    inventory(&mut rpc, req).await;
+    until(&mut rx, |o| terminal(o, 10).is_some()).await;
+    send(
+        &mut stream,
+        json!({"type":"error","error":{"code":"access_denied"}}),
+    )
+    .await;
+    let mut fresh = socket.accept().await;
+    let req = request(&mut fresh, "system.capabilities").await;
+    send(
+        &mut fresh,
+        json!({"id":req["id"],"ok":false,"error":{"code":"access_denied"}}),
+    )
+    .await;
+    assert_eq!(bounded(task).await.unwrap(), Err(Error::Denied));
+    tokio::join!(eof(&mut stream), eof(&mut rpc), eof(&mut fresh));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), socket.listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn focus_denial_recovers_without_replaying_activation_or_looping() {
+    let socket = Socket::new();
+    let (_cancel, mut rx, focus, task) = socket.start_with_focus(false);
+    let mut stream = subscribe(&socket, false, None, 0, 0).await;
+    let mut rpc = socket.accept().await;
+    authenticate(&mut rpc, false).await;
+    let req = request(&mut rpc, "window.list").await;
+    inventory(&mut rpc, req).await;
+    let baseline = until(&mut rx, |o| terminal(o, 10).is_some()).await;
+    let result = focus_request(
+        &focus,
+        FocusIntent {
+            terminal: terminal(&baseline, 10).unwrap().key.clone(),
+        },
+    )
+    .await;
+    let req = request(&mut rpc, "window.list").await;
+    inventory(&mut rpc, req).await;
+    let req = request(&mut rpc, "surface.focus").await;
+    send(
+        &mut rpc,
+        json!({"id":req["id"],"ok":false,"error":{"code":"access_denied"}}),
+    )
+    .await;
+    assert_eq!(
+        bounded(result).await.unwrap(),
+        Err(FocusError::Adapter(Error::Denied))
+    );
+    tokio::join!(eof(&mut stream), eof(&mut rpc));
+
+    let mut stream = subscribe(&socket, false, Some(0), 0, 0).await;
+    let mut rpc = socket.accept().await;
+    authenticate(&mut rpc, false).await;
+    let req = request(&mut rpc, "window.list").await;
+    inventory(&mut rpc, req).await;
+    until(&mut rx, |o| {
+        o.health == Health::Connected && terminal(o, 10).is_some()
+    })
+    .await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), rpc.fill_buf())
+            .await
+            .is_err(),
+        "activation was replayed after recovery"
+    );
+    // Even a second successfully authenticated session must not create an
+    // unbounded loop if it immediately loses access again.
+    send(
+        &mut stream,
+        json!({"type":"error","error":{"code":"access_denied"}}),
+    )
+    .await;
+    assert_eq!(bounded(task).await.unwrap(), Err(Error::Denied));
+    tokio::join!(eof(&mut stream), eof(&mut rpc));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), socket.listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn focus_rejects_stale_boot_and_closed_intents_without_rpc() {
     let socket = Socket::new();
     let (cancel, mut rx, focus, task) = socket.start_with_focus(false);
@@ -322,6 +601,10 @@ async fn native_preparation_must_allow_focus_and_cancellation_preserves_observat
         })
         .await
         .unwrap();
+    // Read-only inventory/recovery precedes native handoff. No mutating RPC
+    // is allowed until the main thread signals readiness.
+    let req = request(&mut rpc, "window.list").await;
+    inventory(&mut rpc, req).await;
     #[cfg(target_os = "macos")]
     {
         let preparation = bounded(preparation).await.unwrap();

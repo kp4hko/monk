@@ -104,6 +104,23 @@ async fn peer_pid_pin_accepts_exact_server_and_rejects_mismatch_before_writing()
     assert_eq!(bounded(peer.read(&mut byte)).await.unwrap(), 0);
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn peer_identity_survives_idle_peer_closure_but_not_local_close() {
+    let socket = Socket::new();
+    let mut connection = socket.connect(Options::default()).await;
+    let peer = socket.accept().await;
+    drop(peer);
+    // Native preparation uses identity captured at connect time, not a
+    // getsockopt on a potentially stale socket immediately before focus.
+    assert_eq!(
+        connection.peer_process_id().unwrap(),
+        std::process::id() as i32
+    );
+    connection.close();
+    assert_eq!(connection.peer_process_id(), Err(Error::Disconnected));
+}
+
 async fn read_request(peer: &mut BufReader<UnixStream>) -> Value {
     let mut line = String::new();
     assert!(bounded(peer.read_line(&mut line)).await.unwrap() > 0);

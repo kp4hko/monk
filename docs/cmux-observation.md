@@ -94,8 +94,18 @@ connection has no trustworthy replay/live boundary.
 Truncated relevant events, invalid chunk assemblies, expiry, slow-consumer errors, local
 queue/budget overflow, and interrupted stream lines invalidate current coverage and retry.
 `SynchronizationLost` distinguishes retryable semantic loss from `Incompatible` wire/schema
-failures. Invalid required fields/protocol and denied/authentication failures stop the worker
-with actionable errors. Transient retries use exponential jitter from 125–250 ms initially,
+failures. Invalid required fields/protocol and authentication failures stop the worker
+with actionable errors; rejected credentials are never automatically resubmitted.
+Denial during initial connection/authentication also stops immediately. Denial on a
+previously established session permits one fresh-session attempt using the normal backoff.
+Another denial stops the worker, even if the fresh session authenticated successfully;
+a 30-second established session replenishes this recovery budget. Explicit Retry starts
+a new observer and budget. Full-session recovery never replays a pane activation: its
+original caller receives the failure and queued activations are rejected across session
+boundaries. Before any activation is sent, read-only focus inventory can instead replace
+only a stale request socket once and continue the same click without interrupting the
+healthy event stream or discarding status; see `cmux-focus.md`.
+Transient retries use exponential jitter from 125–250 ms initially,
 capped at 30 seconds; a 30-second session resets the backoff. No cursor is persisted. Three interrupted advertised replays with no committed-prefix
 progress are also synchronization loss, preventing an endless replay loop on the pinned
 server's backpressure limitation; see `cmux-stream-backpressure.md`. The next acknowledgement

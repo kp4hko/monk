@@ -50,6 +50,8 @@ pub struct RequestConnection {
     io: Option<BufReader<UnixStream>>,
     options: Options,
     next_id: u64,
+    #[cfg(target_os = "macos")]
+    peer_pid: i32,
 }
 
 impl RequestConnection {
@@ -79,10 +81,14 @@ impl RequestConnection {
         {
             return Err(Error::Denied);
         }
+        #[cfg(target_os = "macos")]
+        let process_id = peer_pid(&stream)?;
         Ok(Self {
             io: Some(BufReader::new(stream)),
             options,
             next_id: 1,
+            #[cfg(target_os = "macos")]
+            peer_pid: process_id,
         })
     }
 
@@ -94,7 +100,16 @@ impl RequestConnection {
     /// Kernel peer identity for an explicitly trusted macOS credential prompt.
     /// Does not by itself establish the executable identity of that process.
     pub fn peer_process_id(&self) -> Result<i32, Error> {
-        peer_pid(self.io.as_ref().ok_or(Error::Disconnected)?.get_ref())
+        let io = self.io.as_ref().ok_or(Error::Disconnected)?;
+        // Socket identity is immutable. A repeat lookup after idle closure can
+        // fail before any focus RPC, despite there being no access rejection.
+        #[cfg(target_os = "macos")]
+        {
+            let _ = io;
+            Ok(self.peer_pid)
+        }
+        #[cfg(not(target_os = "macos"))]
+        peer_pid(io.get_ref())
     }
 
     pub fn is_open(&self) -> bool {
@@ -116,6 +131,8 @@ impl RequestConnection {
             io: self.io.take(),
             options: self.options,
             next_id: self.next_id,
+            #[cfg(target_os = "macos")]
+            peer_pid: self.peer_pid,
         };
         let polling = matches!(method, "window.list" | "workspace.list" | "surface.list");
         let result = bounded(self.options.deadline, cancel, async {
@@ -347,8 +364,12 @@ fn connect_error(error: io::Error) -> Error {
 
 #[cfg(target_os = "macos")]
 fn peer_pid(stream: &UnixStream) -> Result<i32, Error> {
-    nix::sys::socket::getsockopt(stream, nix::sys::socket::sockopt::LocalPeerPid)
-        .map_err(|_| Error::Denied)
+    let pid = nix::sys::socket::getsockopt(stream, nix::sys::socket::sockopt::LocalPeerPid)
+        .map_err(|error| io_error(io::Error::from_raw_os_error(error as i32)))?;
+    if pid <= 0 {
+        return Err(Error::Disconnected);
+    }
+    Ok(pid)
 }
 #[cfg(not(target_os = "macos"))]
 fn peer_pid(_: &UnixStream) -> Result<i32, Error> {

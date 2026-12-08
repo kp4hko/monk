@@ -34,7 +34,14 @@ queued events first and uses its existing authenticated request socket. Stream
 frames and assembly expiry continue to be reduced during focus queries. An observed
 `surface.closed` cancels a held query before it can focus; cancelling closes that
 request socket and observation reconnects conservatively. Queued activations do not
-carry across disconnected sessions. Focus has a 15-second total bound in addition
+carry across disconnected sessions. Before native handoff or a mutating focus RPC,
+the observer enumerates inventory on the request socket. Denial, disconnect, or timeout
+in that read-only phase permits one replacement request connection, capability/authentication
+handshake, and fresh inventory. The original stream, status baselines and cursor remain
+intact and continue processing frames. On macOS the replacement is pinned to the original
+request peer PID. Authentication failures are not retried. Once `surface.focus` has been
+sent, uncertain transport failures never replay that activation. Persistent failures still
+return through observer recovery. Focus has a 15-second total bound in addition
 to per-request deadlines. Adapter synchronization/transport failures return through
 normal observer recovery; focus rejection is not connection loss by itself.
 
@@ -59,11 +66,12 @@ The app now permits one outstanding activation and implements a main-thread nati
 handoff (`monk-app/src/native_activation.rs`). Rune's launcher is a nonactivating
 panel; its key focus does not give Monk app-activation rights. On explicit result
 selection Monk calls `NSApplication.activate`. Before any focus RPC, the observer
-sends a `FocusPreparation` containing its kernel request-socket peer PID and waits
+sends a `FocusPreparation` containing its request-socket peer PID (captured from the
+kernel at connection time, not looked up again on a potentially stale socket) and waits
 for readiness while still reducing stream frames. On the main thread Monk resolves
 and retains that exact `NSRunningApplication` (no bundle lookup/launch), waits up to
 two seconds for its own activation, and yields activation to the peer. Only then
-can RPCs run. After exact surface/window acceptance, if the user has not dismissed
+can mutating focus RPCs run (read-only inventory/recovery happens before preparation). After exact surface/window acceptance, if the user has not dismissed
 or switched away, Monk calls `target.activateFromApplication_options(Monk, empty)`
 and hides. It does not activate all windows. A cmux-caused focus loss is normal:
 if the retained peer is already active, completion needs no further activation.

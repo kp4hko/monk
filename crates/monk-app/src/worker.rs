@@ -78,6 +78,7 @@ pub struct Worker {
     preparation: Option<oneshot::Receiver<observer::FocusPreparation>>,
     completed_focus: Option<bool>,
     focus_message: Option<String>,
+    focus_connection_failed: bool,
     cancel: CancellationToken,
     thread: Option<JoinHandle<()>>,
 }
@@ -103,6 +104,7 @@ impl Worker {
             preparation: None,
             completed_focus: None,
             focus_message: None,
+            focus_connection_failed: false,
             cancel,
             thread: Some(thread),
         }
@@ -141,6 +143,7 @@ impl Worker {
             return false;
         }
         self.focus_message = None;
+        self.focus_connection_failed = false;
         self.completed_focus = None;
         self.pending_focus = Some(result);
         true
@@ -164,12 +167,16 @@ impl Worker {
     }
     pub fn focus_failure(&mut self, message: String) {
         self.focus_message = Some(message);
+        self.focus_connection_failed = false;
     }
     pub fn drain(&mut self, panel: &mut Panel) {
+        let mut recovered = false;
         for _ in 0..64 {
             let Ok(observation) = self.output.try_recv() else {
                 break;
             };
+            recovered |=
+                observation.health == Health::Connected && panel.health != Health::Connected;
             if observation.core.runtimes().is_empty() && observation.failure.is_some() {
                 // A worker/discovery failure without a boot must not erase the
                 // last reduced observation or turn stale data into emptiness.
@@ -197,6 +204,15 @@ impl Worker {
                     Some(Some("Session no longer available".into()))
                 }
                 Ok(Err(FocusError::Adapter(e))) => {
+                    if self.focus_message.is_none() {
+                        self.focus_connection_failed = matches!(
+                            e,
+                            monk_cmux::Error::Denied
+                                | monk_cmux::Error::Disconnected
+                                | monk_cmux::Error::Timeout
+                                | monk_cmux::Error::SynchronizationLost
+                        );
+                    }
                     Some(Some(format!("Focus failed — {}", health_copy(e.health()))))
                 }
                 Err(oneshot::error::TryRecvError::Closed) => {
@@ -215,6 +231,11 @@ impl Worker {
                     self.focus_message = message;
                 }
             }
+        }
+        if recovered && self.focus_connection_failed && self.pending_focus.is_none() {
+            self.focus_message = None;
+            self.focus_connection_failed = false;
+            panel.message = None;
         }
         if let Some(message) = &self.focus_message {
             panel.message = Some(message.clone());
@@ -381,6 +402,7 @@ mod tests {
             preparation: None,
             completed_focus: None,
             focus_message: None,
+            focus_connection_failed: false,
             cancel: CancellationToken::new(),
             thread: None,
         };
@@ -427,7 +449,7 @@ mod tests {
 
     #[test]
     fn focus_is_identity_bearing_single_flight_and_failure_survives_observations() {
-        let (_, output) = mpsc::channel(1);
+        let (observations, output) = mpsc::channel(8);
         let (commands, _) = mpsc::channel(1);
         let (focus, mut input) = mpsc::channel(1);
         let mut worker = Worker {
@@ -438,6 +460,7 @@ mod tests {
             preparation: None,
             completed_focus: None,
             focus_message: None,
+            focus_connection_failed: false,
             cancel: CancellationToken::new(),
             thread: None,
         };
@@ -467,7 +490,47 @@ mod tests {
             panel.message.as_deref(),
             Some("Session no longer available")
         );
-        assert!(worker.focus(intent));
+        assert!(worker.focus(intent.clone()));
+        input
+            .try_recv()
+            .unwrap()
+            .reply
+            .send(Err(FocusError::Adapter(monk_cmux::Error::Denied)))
+            .unwrap();
+        worker.drain(&mut panel);
+        assert!(panel.message.as_ref().unwrap().contains("Access denied"));
+        for health in [Health::Connecting, Health::Connected] {
+            observations
+                .try_send(Observation {
+                    core: Core::default(),
+                    health,
+                    failure: None,
+                    committed_cursor: None,
+                })
+                .unwrap();
+        }
+        worker.drain(&mut panel);
+        assert!(
+            panel.message.is_none(),
+            "recovered connection left a sticky focus error"
+        );
+        assert!(worker.focus_message.is_none());
+
+        // Native handoff failures must not disappear just because the socket
+        // reconnects; they still require a new explicit activation.
+        worker.focus_failure("Native handoff refused".into());
+        for health in [Health::Connecting, Health::Connected] {
+            observations
+                .try_send(Observation {
+                    core: Core::default(),
+                    health,
+                    failure: None,
+                    committed_cursor: None,
+                })
+                .unwrap();
+        }
+        worker.drain(&mut panel);
+        assert_eq!(panel.message.as_deref(), Some("Native handoff refused"));
     }
 
     #[test]

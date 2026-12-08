@@ -104,6 +104,7 @@ async fn observe_state(
 ) -> Result<(), Error> {
     let start = Instant::now();
     let mut replay_stalls = ReplayStalls::default();
+    let mut denial_retried = false;
     let mut backoff = Backoff::new(
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -125,9 +126,19 @@ async fn observe_state(
         }
         let connected_at = Instant::now();
         let before = state.committed_cursor();
-        let error = session(config, password, cancel, &output, state, start, focus)
-            .await
-            .unwrap_err();
+        let mut established = false;
+        let error = session(
+            config,
+            password,
+            cancel,
+            &output,
+            state,
+            start,
+            focus,
+            &mut established,
+        )
+        .await
+        .unwrap_err();
         let error = replay_stalls.classify(
             before,
             state.committed_cursor(),
@@ -139,10 +150,21 @@ async fn observe_state(
             return Err(error);
         }
         publish_failure(state, error, &output, config.transport.deadline, cancel).await?;
+        // A denial on an established session may be stale connection state.
+        // Try fresh sockets once, but never resubmit rejected credentials or
+        // loop on persistent denial. A stable session replenishes this budget.
+        if established && connected_at.elapsed() >= Duration::from_secs(30) {
+            denial_retried = false;
+        }
+        if error == Error::Denied {
+            if !established || denial_retried {
+                return Err(error);
+            }
+            denial_retried = true;
+        }
         if matches!(
             error,
-            Error::Denied
-                | Error::AuthenticationRequired
+            Error::AuthenticationRequired
                 | Error::AuthenticationFailed
                 | Error::Incompatible
                 | Error::InvalidConfiguration
@@ -213,6 +235,7 @@ impl Reader {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn session(
     config: &Config,
     password: Option<&Password>,
@@ -221,6 +244,7 @@ async fn session(
     state: &mut Reconciler,
     start: Instant,
     focus: &mut mpsc::Receiver<FocusRequest>,
+    established: &mut bool,
 ) -> Result<(), Error> {
     // Subscribe before making any inventory query. Reader owns its read future:
     // selecting topology/timers never cancels a partially consumed stream line.
@@ -236,6 +260,7 @@ async fn session(
     let (mut reader, mut rx) = Reader::spawn(stream, config.event_buffer, cancel.clone());
     let mut request = RequestConnection::connect(&config.path, config.transport, cancel).await?;
     request.capabilities(password, cancel).await?;
+    *established = true;
     publish(
         state,
         Health::Connected,
@@ -305,7 +330,7 @@ async fn session(
             _ = tick.tick() => state.expire(start.elapsed())?,
             Some(command) = focus.recv() => {
                 let result = execute_focus(command.intent, command.prepare, &mut request, state, &mut rx,
-                    &mut reader, start, output, config.transport.deadline, cancel).await;
+                    &mut reader, start, output, config.transport.deadline, cancel, config, password).await;
                 let failure = match &result {
                     Err(crate::focus::FocusError::Adapter(error))
                         if !matches!(error, Error::RequestFailed | Error::RateLimited { .. } | Error::InvalidConfiguration) => Some(*error),
@@ -317,6 +342,36 @@ async fn session(
             },
         }
     }
+}
+
+/// Recover at most once, before any mutating RPC or native activation handoff.
+async fn focus_inventory(
+    request: &mut RequestConnection,
+    config: &Config,
+    password: Option<&Password>,
+    cancel: &CancellationToken,
+) -> Result<Vec<topology::TerminalSurface>, Error> {
+    // Pin replacement sockets to the original process on macOS, where native
+    // handoff needs that identity. Never hand off to a replacement installation.
+    #[cfg(target_os = "macos")]
+    let expected_pid = request.peer_process_id()?;
+    match topology::enumerate(request, cancel).await {
+        Ok(inventory) => return Ok(inventory),
+        Err(Error::Denied | Error::Disconnected | Error::Timeout) => {}
+        Err(error) => return Err(error),
+    }
+    request.close();
+    let options = config.transport;
+    #[cfg(target_os = "macos")]
+    let options = crate::transport::Options {
+        expected_peer_pid: Some(expected_pid),
+        ..options
+    };
+    let mut fresh = RequestConnection::connect(&config.path, options, cancel).await?;
+    fresh.capabilities(password, cancel).await?;
+    let inventory = topology::enumerate(&mut fresh, cancel).await?;
+    *request = fresh;
+    Ok(inventory)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -331,6 +386,8 @@ async fn execute_focus(
     output: &mpsc::Sender<Observation>,
     deadline: Duration,
     cancel: &CancellationToken,
+    config: &Config,
+    password: Option<&Password>,
 ) -> Result<crate::focus::FocusResult, crate::focus::FocusError> {
     use crate::focus::FocusError;
     while let Ok(frame) = rx.try_recv() {
@@ -342,6 +399,9 @@ async fn execute_focus(
         .resolve_focus(&intent)
         .map_err(|_| FocusError::Unavailable)?;
     let action = async {
+        // Only this read-only phase may replace a stale request socket. Keep
+        // the stream/reconciler alive and do not replay a possibly sent focus.
+        let inventory = focus_inventory(request, config, password, cancel).await?;
         if let Some(prepare) = prepare {
             let peer_pid = request.peer_process_id()?;
             let (ready, wait) = oneshot::channel();
@@ -352,7 +412,9 @@ async fn execute_focus(
                 return Err(Error::RequestFailed.into());
             }
         }
-        let selected = crate::focus::focus(request, &intent.terminal, cancel).await?;
+        let selected =
+            crate::focus::focus_with_inventory(request, &intent.terminal, Some(inventory), cancel)
+                .await?;
         crate::focus::raise_window(request, &selected, cancel).await?;
         Ok(selected)
     };

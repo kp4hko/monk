@@ -53,6 +53,17 @@ pub async fn focus(
     key: &TerminalKey,
     cancel: &CancellationToken,
 ) -> Result<FocusResult, FocusError> {
+    focus_with_inventory(conn, key, None, cancel).await
+}
+
+/// The observer may supply an inventory obtained during read-only connection
+/// recovery. Once surface.focus is sent, transport failures are never retried.
+pub(crate) async fn focus_with_inventory(
+    conn: &mut RequestConnection,
+    key: &TerminalKey,
+    mut initial_inventory: Option<Vec<topology::TerminalSurface>>,
+    cancel: &CancellationToken,
+) -> Result<FocusResult, FocusError> {
     let surface_id = Uuid::parse_str(&key.surface.0)
         .ok()
         .filter(|id| !id.is_nil())
@@ -61,7 +72,10 @@ pub async fn focus(
         return Err(Error::InvalidConfiguration.into());
     }
     for attempt in 0..2 {
-        let inventory = topology::enumerate(conn, cancel).await?;
+        let inventory = match initial_inventory.take() {
+            Some(inventory) => inventory,
+            None => topology::enumerate(conn, cancel).await?,
+        };
         let target = inventory
             .iter()
             .find(|s| s.id == surface_id)

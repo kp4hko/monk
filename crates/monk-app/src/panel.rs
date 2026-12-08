@@ -45,7 +45,11 @@ impl Panel {
         self.health = health;
         if self.open {
             for key in &self.targets {
-                if !self.view.sessions.iter().any(|s| s.terminal == *key) {
+                // Missing rows during connection recovery are not evidence of
+                // closure. Keep navigation stable until connected inventory.
+                if health == Health::Connected
+                    && !self.view.sessions.iter().any(|s| s.terminal == *key)
+                {
                     self.unavailable.insert(key.clone());
                 }
             }
@@ -236,6 +240,26 @@ mod tests {
         p.open();
         assert_eq!(p.targets.len(), 2);
     }
+    #[test]
+    fn transient_recovery_does_not_tombstone_rows_or_require_reopening() {
+        let (mut c, r) = core();
+        let key = add(&mut c, &r, "A");
+        let mut p = Panel::default();
+        p.apply(&c, Health::Connected);
+        p.open();
+        p.apply(&Core::default(), Health::Connecting);
+        assert!(p.target(0).is_none());
+        p.apply(&c, Health::Connected);
+        assert!(p.is_open());
+        assert_eq!(p.target(0).unwrap().terminal, key);
+        // Connected inventory closure still makes a permanent tombstone.
+        c.apply(Update::TopologyRemove { key }).unwrap();
+        p.apply(&c, Health::Connected);
+        add(&mut c, &r, "A");
+        p.apply(&c, Health::Connected);
+        assert!(p.target(0).is_none());
+    }
+
     #[test]
     fn search_arrows_and_digits_resolve_exact_identity_without_acknowledgement() {
         let (mut c, r) = core();
